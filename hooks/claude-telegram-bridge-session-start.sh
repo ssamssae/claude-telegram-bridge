@@ -87,6 +87,31 @@ if not env_pane:
     write_hook_log("skip", reason="no_tmux_pane")
     raise SystemExit(0)
 
+# T-261126-037: 다른 엔진 CLI(그록 등)도 ~/.claude 의 SessionStart 훅을 실행한다. 대화창 클로드가
+# Bash 로 띄운 그록은 TMUX_PANE·CLAUDE_CODE_ENTRYPOINT=cli 를 물려받아 위 두 관문을 지나고, 그록
+# 기록(~/.grok/sessions/…/updates.jsonl)이 대화창 번호로 적혔다. 브릿지는 그 파일로 갈아탔다가
+# 클로드 기록을 offset=0 으로 다시 읽어 옛 텔레그램 메시지를 「⌨️ 터미널 입력」으로 재방송했다
+# (실사고 11/26 22:25 macOS 노드). 클로드 기록 폴더 밖의 기록은 적지 않는다.
+def claude_projects_roots():
+    roots = [os.environ.get("CLB_CLAUDE_PROJECTS_DIR", "").strip() or "~/.claude/projects"]
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if config_dir:
+        roots.append(os.path.join(config_dir, "projects"))
+    return [Path(root).expanduser().resolve() for root in roots]
+
+
+def inside_claude_projects(path):
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except Exception:
+        return False
+    return any(root == resolved or root in resolved.parents for root in claude_projects_roots())
+
+
+if not inside_claude_projects(transcript):
+    write_hook_log("skip", reason="non_claude_transcript", transcript_path=str(transcript))
+    raise SystemExit(0)
+
 pane_pid = 0
 
 

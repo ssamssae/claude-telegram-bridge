@@ -1402,6 +1402,112 @@ def approval_callback_chat_allowed(chat: dict[str, Any] | None, allowed_user: st
     )
 
 
+# T-261125-037: 전화 도우미 통화 실시간 전달 메시지의 「📵 통화 종료」 단추.
+#   단추를 누르면 통화 폴더에 owner-end 신호 파일 하나만 만든다. 통화를 끊는 일은 전화 도우미 통화
+#   제어기가, 메시지 고치기는 실시간 전달 감시기가 한다 — 여기서는 둘 다 하지 않는다.
+#   상태 파일이 없는 노드에서는 아무것도 만들지 않고 답만 한다(이 브릿지는 여러 노드 공용이다).
+#   경로는 환경 변수로 바꿀 수 있다 — 시험은 가짜 HOME 에서만 돈다.
+PHONE_END_CALLBACK_PREFIX = "phone-end"
+PHONE_END_TOKEN_RE = re.compile(r"[0-9a-f]{16}")
+PHONE_END_SIGNAL_NAME = "owner-end"
+PHONE_END_TOAST_SENT = "전화 도우미에게 통화를 끊으라고 전했어요"
+PHONE_END_TOAST_ALREADY = "이미 끊는 중이에요"
+PHONE_END_TOAST_ENDED = "이미 끝난 통화예요"
+PHONE_END_TOAST_UNKNOWN = "알 수 없는 통화예요"
+PHONE_END_TOAST_OFF = "통화 종료 단추가 꺼져 있어요"
+PHONE_END_TOAST_FAILED = "통화 종료 신호를 남기지 못했어요"
+
+
+def phone_end_paths() -> dict[str, Path]:
+    """부를 때마다 환경 변수를 다시 읽는다(시험이 env 를 바꿔 끼운다)."""
+    return {
+        "state": Path(os.environ.get("CLB_PHONE_RELAY_STATE", "~/.phone/live-relay-state.json")).expanduser(),
+        "relay_off": Path(os.environ.get("CLB_PHONE_RELAY_OFF", "~/.phone/live-relay.off")).expanduser(),
+        "end_off": Path(os.environ.get("CLB_PHONE_END_OFF", "~/.phone/live-relay-end.off")).expanduser(),
+        "root": Path(os.environ.get(
+            "CLB_PHONE_CALL_ROOT", "~/.phone/calls"
+        )).expanduser(),
+    }
+
+
+def phone_end_signal(data: str, now: float | None = None) -> tuple[str, str]:
+    """phone-end::<token> 하나를 처리해 (결과, 답 문구)를 돌려준다. 채팅 확인은 호출부가 한다.
+
+    부작용은 성공했을 때 <통화 폴더>/owner-end 한 개를 O_CREAT|O_EXCL 0600 으로 만드는 것뿐이다.
+    상태 파일·통화 폴더는 읽기만 한다.
+    """
+    paths = phone_end_paths()
+    # 전체 끄기(live-relay.off)는 이 단추까지 끈다 — 단추만 끄는 파일은 live-relay-end.off.
+    if paths["relay_off"].exists() or paths["end_off"].exists():
+        return "off", PHONE_END_TOAST_OFF
+    parts = data.split("::")
+    token = parts[1] if len(parts) == 2 else ""
+    if not PHONE_END_TOKEN_RE.fullmatch(token):
+        return "bad_token", PHONE_END_TOAST_UNKNOWN
+    try:
+        state = json.loads(paths["state"].read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "no_state", PHONE_END_TOAST_UNKNOWN
+    calls = state.get("calls") if isinstance(state, dict) else None
+    entry = calls.get(token) if isinstance(calls, dict) else None
+    if not isinstance(entry, dict):
+        return "unknown_token", PHONE_END_TOAST_UNKNOWN
+    call_state = entry.get("state")
+    if call_state == "ended":
+        return "ended", PHONE_END_TOAST_ENDED
+    if call_state == "ending":
+        return "already", PHONE_END_TOAST_ALREADY
+    if call_state != "live":
+        return "bad_state", PHONE_END_TOAST_UNKNOWN
+    raw_dir = entry.get("dir")
+    if not isinstance(raw_dir, str) or not os.path.isabs(raw_dir):
+        return "bad_dir", PHONE_END_TOAST_UNKNOWN
+    # 심링크를 다 풀고 나서 ROOT 아래(ROOT 자신은 아님)인지 본다.
+    root_real = os.path.realpath(str(paths["root"]))
+    dir_real = os.path.realpath(raw_dir)
+    if dir_real == root_real or os.path.commonpath([root_real, dir_real]) != root_real:
+        return "outside_root", PHONE_END_TOAST_UNKNOWN
+    if not os.path.isdir(dir_real):
+        return "bad_dir", PHONE_END_TOAST_UNKNOWN
+    body = json.dumps(
+        {"schema": 1, "at": int(time.time() if now is None else now), "by": "telegram", "token": token},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = None
+    try:
+        if os.open in os.supports_dir_fd:
+            # 확인한 폴더를 연 손잡이 기준으로 만든다 — 확인 뒤 폴더가 심링크로 바뀌어도 따라가지 않는다.
+            dir_fd = os.open(dir_real, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+            fd = os.open(
+                PHONE_END_SIGNAL_NAME,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+                0o600,
+                dir_fd=dir_fd,
+            )
+        else:
+            fd = os.open(
+                os.path.join(dir_real, PHONE_END_SIGNAL_NAME),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+                0o600,
+            )
+    except FileExistsError:
+        return "already", PHONE_END_TOAST_ALREADY
+    except OSError:
+        return "write_failed", PHONE_END_TOAST_FAILED
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    try:
+        # 내용은 기록용이다. 통화 제어기는 파일이 있는지만 본다 — 쓰기가 실패해도 신호는 섰다.
+        os.write(fd, body)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return "sent", PHONE_END_TOAST_SENT
+
+
 def approval_grant_decision(
     source: str,
     payload: str,
@@ -2417,6 +2523,16 @@ def mesh_cutover_call(method, params, *, bot_token=None):
 
 def mesh_cutover_applies(method, params):
     return False  # Public requests use the direct Telegram API path.
+
+
+# T-261206-143: the fleet route table is private. "" (no route node) makes the
+# flood-cooldown key fall back to the bridge-only CLB_BRIDGE_<consumer> name.
+def mesh_route_node() -> str:
+    return ""
+
+
+def mesh_egress_route_node(physical_route_node: str) -> str:
+    return ""  # No fleet route table, so no egress route node.
 
 
 class MeshRouteRetiredError(RuntimeError):
@@ -3979,7 +4095,10 @@ def parse_pane_choice(screen: str):
 
     title = _choice_title(lines, idx)
     context = _choice_context(lines, idx, title)
-    signature_context = "\n".join(_choice_context(lines, idx, title, truncate=False))
+    # T-261126-031: 잘리지 않은 본문 — 카드에는 안 싣고 승인 카드 「누가 묻나」 기록 대조·풀이에만 쓴다.
+    #   새 rm 경고(4줄)+자동 거절 안내(2줄)가 6줄을 다 채우면 명령 줄이 잘려 대조가 늘 실패했다(11/26 실물 3장).
+    context_full = _choice_context(lines, idx, title, truncate=False)
+    signature_context = "\n".join(context_full)
     countdown = CHOICE_AUTO_DENY_RE.search(signature_context)
     expires_in = int(countdown[2]) * 60 + int(countdown[3]) if countdown else None
     # Only the known CLI countdown is volatile. Commands, warnings and options
@@ -4012,6 +4131,7 @@ def parse_pane_choice(screen: str):
         "kind": kind,
         "title": title,
         "context": context,
+        "context_full": context_full,
         "options": options,
         "selected": marked[0],
         "signature": hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12],
@@ -4167,9 +4287,18 @@ APPROVAL_TITLE_KO = (
     (re.compile(r"^Do you want to create (.+)\?$", re.I), "{0} 파일을 만들까요?"),
     (re.compile(r"^Do you want to overwrite (.+)\?$", re.I), "{0} 파일을 덮어쓸까요?"),
     (re.compile(r"^Do you want to allow Claude to fetch this content\?$", re.I), "이 웹 내용을 가져와도 될까요?"),
+    (re.compile(r"^Switch model\?$", re.I), "모델을 바꿀까요?"),
+    (re.compile(r"^Change effort level\?$", re.I), "생각 깊이(effort)를 바꿀까요?"),
 )
+# T-261126-031: 모델·생각 깊이 바꾸기 창은 도구 허락이 아니라 설정 확인이다 — 🔐 「허락을 묻습니다」 대신 설정 머리말.
+#   분류(kind=approval)·서명·단추 축은 그대로 두고 카드 글만 바꾼다.
+APPROVAL_SETTINGS_TITLE_RE = re.compile(r"^(?:switch model|change effort level)\?$", re.I)
 # 앞에 있는 것이 먼저다(구체적인 경고 → 일반 경고).
 APPROVAL_REASON_KO = (
+    # T-261126-031: Claude Code 새 경고(11/26 macOS 노드 실물 카드) 「can't be sure it read this command the way the
+    #   shell will, so it can't rule out a dangerous removal」 — 줄바꿈·「│」 테두리는 _approval_norm 이 걷는다.
+    ("can't rule out a dangerous removal",
+     "클로드 코드가 이 명령을 셸과 똑같이 읽었는지 확신하지 못해, 파일을 지우는 명령일 수 있어서 확인합니다."),
     ("dangerous rm operation on possibly-empty variable",
      "변수가 비면 엉뚱한 파일을 지울 수 있는 rm 명령이라 클로드 코드가 확인합니다."),
     ("command contains", "명령 안에 클로드 코드가 따로 확인하는 꼴이 들어 있어 묻습니다."),
@@ -4200,6 +4329,14 @@ def approval_option_ko(label: str) -> str:
         return "예, 다음부터 이 접근은 안 묻기"
     if low.startswith("no, and tell claude"):
         return "아니오 (다르게 하라고 말하기)"
+    m = re.match(r"yes, switch to\s+(.+)$", low)
+    if m:
+        target = text[len(text) - len(m[1]):].strip()
+        return f"예, 「{target}」로 바꾸기"
+    if low == "no, go back":
+        return "아니오, 돌아가기"
+    if low.startswith("no, keep the current model"):
+        return "아니오, 지금 모델 그대로"
     return text
 
 
@@ -4212,10 +4349,12 @@ def approval_hints(parsed, origin=None) -> dict:
         if m:
             title_ko = template.format(*m.groups())
             break
-    context = " ".join(parsed.get("context") or [])
-    low = context.translate(_APOSTROPHES).lower()
+    context = " ".join(parsed.get("context_full") or parsed.get("context") or [])
+    low = _approval_norm(context).translate(_APOSTROPHES).lower()
     reason = next((ko for key, ko in APPROVAL_REASON_KO if key in low), None)
     hints = {"title": title_ko, "reason": reason, "rm": bool(APPROVAL_RM_RE.search(" " + context))}
+    if APPROVAL_SETTINGS_TITLE_RE.match(title.strip()):
+        hints["settings"] = True
     if origin:
         hints["origin"] = origin.get("origin")
         if origin.get("agent"):
@@ -4326,13 +4465,17 @@ def choice_card_text(parsed, translate=lambda text: text) -> str:
     hints = parsed.get("hints")
     if hints:
         origin = hints.get("origin")
-        if origin == "subagent":
-            who = f"보조 에이전트 「{hints['agent']}」가" if hints.get("agent") else "보조 에이전트가"
-        elif origin == "main":
-            who = "본 화면 클로드가"
+        if hints.get("settings"):
+            head = "⚙️ 클로드 설정을 바꿀지 묻습니다"
         else:
-            who = "클로드가"
-        rows = [f"🔐 {who} 허락을 묻습니다", hints.get("title") or str(parsed["title"])]
+            if origin == "subagent":
+                who = f"보조 에이전트 「{hints['agent']}」가" if hints.get("agent") else "보조 에이전트가"
+            elif origin == "main":
+                who = "본 화면 클로드가"
+            else:
+                who = "클로드가"
+            head = f"🔐 {who} 허락을 묻습니다"
+        rows = [head, hints.get("title") or str(parsed["title"])]
         if hints.get("action"):
             rows.append(f"하는 일: {hints['action']}")
         if hints.get("reason"):
@@ -4428,6 +4571,15 @@ FEEDBACK_GONE_TEXT = "이 초안은 이제 이 노드에 없어요(이미 보냈
 FEEDBACK_LATER_TEXT = "나중에로 남겼어요. 초안은 이 노드에 그대로 있어요. 보내려면 /feedback 을 보내 주세요."
 FEEDBACK_CHANGED_TEXT = "화면이 카드와 달라서 아무 키도 누르지 않았어요."
 FEEDBACK_UNCONFIRMED_TEXT = "보냈는지 확인하지 못했어요. 터미널을 확인해 주세요. 다시 보내지 않았어요."
+# T-261129-022: 터미널이 일하는 중에 알림 카드 「보내기」를 누르면 예전엔 짧은 토스트만 뜨고 아무 일도 없었다. 기록도 없었다.
+#   실측 2026-11-29 작업 노드: 카드 13:29:38 발송, 13:29:38~13:30:37 내내 state=generating(사용자 글이 연달아 들어옴),
+#   사용자 「근데 브릿지 보내기버튼 눌러서는 작동을 안하던데?」 → 터미널 상자에서 2 를 두 번 눌러 직접 보냈다.
+#   이제 카드를 「기다림(queued)」으로 바꿔 두고, 터미널이 쉬거나(입력줄) 같은 초안의 상자가 뜨면 그때 한 번 보낸다.
+#   기다리는 동안 카드에는 「취소」만 있다. 다른 피드백 창·다른 초안 상자에는 키를 누르지 않는다.
+FEEDBACK_QUEUED_TEXT = "⏳ 보내기를 받았어요. 터미널이 일하는 중이라 쉬는 순간 보낼게요. 멈추려면 「취소」를 눌러 주세요."
+FEEDBACK_QUEUE_CANCELLED_TEXT = "보내기를 취소했어요. 아무것도 보내지 않았어요. 초안은 이 노드에 그대로 있어요. 보내려면 /feedback 을 보내 주세요."
+FEEDBACK_QUEUE_EXPIRED_TEXT = "보내기를 기다린 지 2시간이 넘어 보내지 않았어요. 초안은 이 노드에 그대로 있어요. 보내려면 /feedback 을 보내 주세요."
+FEEDBACK_QUEUE_MAX_SECONDS = 2 * 3600  # 몇 시간 뒤 뜻밖에 보내지지 않게 기한을 둔다(검수 지적)
 # ── 초안 상자 (T-261031-014) ──────────────────────────────────────────────────────────
 # 실측 2026-10-31 21:31~21:33 KST 작업 노드(tui=fullscreen, 55열): SendFeedback 도구가 초안을 저장한 턴이 끝나면 입력줄·상태줄
 #   자리에 둥근 상자가 뜬다 — 「✻ Bug report drafted: <제목> …」 + 초안 요약(안쪽 세로줄) + 「1 to review · 2 to send · 0 to dismiss」.
@@ -4891,6 +5043,8 @@ def feedback_card_text(card: dict[str, Any], translate=lambda text: text) -> str
     elif kind == "notice":
         rows.append(translate("보내기를 누르면 이 초안과 초안을 만든 대화 기록, 환경 정보가 Anthropic 에 가요."))
         rows.append(translate("누른 뒤 터미널 화면이 이 초안과 같은지 확인하고 나서 보내요."))
+        if card.get("state") == "queued":
+            rows += ["", translate(FEEDBACK_QUEUED_TEXT)]
     else:
         rows.append(translate("대화 기록도 함께 가요(터미널 표시: yes).") if card.get("transcript")
                     else translate("대화 기록 첨부 여부는 터미널 화면에서 확인해 주세요."))
@@ -4919,6 +5073,8 @@ def feedback_card_keyboard(card: dict[str, Any], translate=lambda text: text) ->
         return [[button(translate("보내기"), "send"), back] if card.get("sendable") else [back]]
     if not card.get("sendable"):
         return [[button(translate("나중에"), "later")]]
+    if card.get("kind") == "notice" and card.get("state") == "queued":
+        return [[button(translate("취소"), "cancel")]]
     return [[button(translate("보내기"), "send"), button(translate("나중에"), "later")]]
 
 
@@ -4946,6 +5102,8 @@ ASKQ_REVIEW_TITLE = "Ready to submit your answers?"
 ASKQ_TEXT_MAX = 500
 ASKQ_CLIPPED_HINT_RE = re.compile(r"^Enter to select\s*·\s*↑/↓ to navigate\s*·\s*Esc to cancel$")
 ASKQ_FULL_HINT_RE = re.compile(r"^Enter to select\s*·\s*↑/↓ to navigate\s*·\s*(?:ctrl\+g to edit in Vim\s*·\s*)?Esc to cancel$")
+# T-261125-043: Claude Code 2.1.331 은 질문 윗부분이 화면 밖으로 밀리면 힌트 바로 위에 「↑ 7 more lines」를 그린다.
+ASKQ_SCROLL_MARK_RE = re.compile(r"^[↑↓] \d+ more lines?$")
 # T-261027-007: 보기에 preview 가 있으면 터미널이 오른쪽에 본문 상자를 그리고 끝줄에 「n to add notes」를 더한다.
 ASKQ_PREVIEW_HINT_RE = re.compile(r"^Enter to select\s*·\s*↑/↓ to navigate\s*·\s*n to add notes\s*·\s*Esc to cancel$")
 # T-261108-016: 질문 여러 개(탭+Submit) 화면의 힌트. macOS 노드 55열 창은 이 줄을 「… Esc to」/「cancel」로 접는다
@@ -5522,6 +5680,9 @@ def parse_ask_question(screen: str, *, question_tool=None, session_id=None):
     lines = [line.rstrip() for line in text.splitlines()]
     while lines and not lines[-1].strip():
         lines.pop()
+    # T-261125-043: 힌트 바로 위의 스크롤 표시 줄은 질문 글이 아니라 화면 장식이다 — 끝 4줄 안에서만 뺀다.
+    lines = [line for idx, line in enumerate(lines)
+             if not (idx >= len(lines) - 4 and ASKQ_SCROLL_MARK_RE.fullmatch(line.strip()))]
     if not lines:
         return None
     # Narrow fullscreen terminals wrap the extra Vim hint after freeform focus.
@@ -6318,7 +6479,8 @@ def parse_progress_signal(text: str) -> tuple[int | None, int | None]:
         current, total = int(match.group(1)), int(match.group(2))
     except ValueError:
         return (None, None)
-    if total <= 0 or current < 0:
+    # T-261124-050: 분자가 분모보다 크면 진행이 아니다(경로 「3.14/3.14.5」 가 14/3 → 467% 카드).
+    if total <= 0 or current < 0 or current > total:
         return (None, None)
     return (current, total)
 
@@ -6769,7 +6931,7 @@ def format_progress_line(item: "ProgressItem", *, now: float) -> str:
     recent = format_subagent_recent(item, now=now) if item.kind == "subagent" else ""
     if item.total:
         current = item.current or 0
-        pct = int(round(100 * current / item.total))
+        pct = max(0, min(100, int(round(100 * current / item.total))))  # T-261124-050 안전망
         bar = progress_board_bar(current, item.total)
         line = f"{kind_icon} · {item.label}\n{bar} {pct}% ({current}/{item.total}) · {elapsed}"
         # T-261124-041: 끝낸 몫이 있으면 같은 빠르기로 어림한 남은 시간을 붙인다(「어림」 표시).
@@ -7630,6 +7792,79 @@ def telegram_retry_after_seconds(body: str, headers: Any = None, default: float 
     return default
 
 
+# T-261206-143 — 직송 429 를 공유 쿨다운 스탬프로 지키는 문 (개선안 T-261206-144 §4-4 · PR 1).
+# 사고(12/06 20:11 macOS 노드): 직송 call() 이 retry_after 12922 를 받고 61초×3 자고 버렸다.
+# 스탬프를 안 남겨 차단 중에도 1분마다 때렸고 최종 답을 잃었다. 스탬프는 감속기
+# (telegram_send_throttle) 의 기존 형식·키 (token_env, chat_id) 를 그대로 쓴다 — mesh_send 가
+# 같은 봇·대화방에 쓰는 이름과 같아야 서로의 스탬프를 본다(macOS 노드 실측: 살아 있던 스탬프 파일명
+# 07cf56d2… = sha256("<노드 봇 token_env>|<대화방 id>")[:16]). 쿨다운 중에는 고치기·입력 중 표시를 버리고
+# 일반 sendMessage(최종 답·카드·회신)는 기존 outbox 파일에 보관했다가 만기 뒤 5초에 한 통씩 낸다.
+# 끄기 스위치: CLB_FLOOD_GATE=0 이면 예전 동작(스탬프·문·보관 없음).
+FLOOD_GATE_HELD = "held_flood_cooldown"
+FLOOD_GATE_DROPPED = "dropped_flood_cooldown"
+FLOOD_GATE_ARM_MARGIN_SECONDS = 2.0
+FLOOD_GATE_FLUSH_SPACING_SECONDS = 5.0
+FLOOD_GATE_HELD_MAX_AGE_SECONDS = 24 * 3600.0
+FLOOD_GATE_HELD_MAX_ENTRIES = 200
+FLOOD_GATE_FLUSHED_MEMORY_SECONDS = 600.0
+# 받기·조회는 문 밖이다. getUpdates 는 자기 retry_after 대로 계속 돈다.
+FLOOD_GATE_EXEMPT_METHODS = frozenset({"getUpdates", "getMe", "getWebhookInfo", "deleteWebhook", "getFile"})
+
+
+def flood_gate_enabled() -> bool:
+    if telegram_send_throttle is None:
+        return False  # 감속기 모듈 부재 = 예전 동작(fail-open)
+    return (os.environ.get("CLB_FLOOD_GATE") or "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def bridge_flood_token_env() -> str:
+    """mesh_send 가 이 노드 클로드 봇에 쓰는 route["token_env"] 이름 (값이 아니라 env 이름).
+
+    mesh_send.Routes.token_env(node, "claude") 와 같은 순서: claude_bot_token_env →
+    legacy_env_aliases[0] → MAC 예외 → 패턴. 노드를 못 풀면 브릿지 전용 키로 쓴다.
+    """
+    try:
+        node = mesh_egress_route_node(mesh_route_node())
+    except Exception:  # noqa: BLE001 - 은퇴·미해석 노드는 브릿지 전용 키로
+        node = ""
+    if node:
+        # SCRIPT_DIRECTORY 대신 자기완결 경로 — 공개 export 는 그 상수 정의를 떼어낸다
+        # (T-260801-113, 미정의 전역 게이트가 잡는다).
+        policy_path = Path(
+            os.environ.get("CLB_ROUTES_POLICY_JSON")
+            or Path(__file__).resolve().parent.parent / "policy" / "routes.json"
+        )
+        try:
+            payload = json.loads(policy_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = {}
+        nodes = payload.get("nodes") if isinstance(payload, dict) else None
+        cfg = nodes.get(node) if isinstance(nodes, dict) else None
+        if isinstance(cfg, dict):
+            primary = str(cfg.get("claude_bot_token_env") or "")
+            if primary:
+                return primary
+            aliases = cfg.get("legacy_env_aliases") or []
+            if isinstance(aliases, list) and aliases:
+                return str(aliases[0])
+            node_key = str(cfg.get("node_key") or "").upper()
+            if node_key == "MAC":
+                return "TELEGRAM_BOT_TOKEN_MACBOOK"
+            if node_key:
+                return f"TELEGRAM_BOT_TOKEN_{node_key}"
+    consumer = (os.environ.get("CLB_NODE") or node or "claude").strip() or "claude"
+    return f"CLB_BRIDGE_{consumer.upper()}"
+
+
+def flood_hold_key(method: str, chat_id: str, params: dict[str, Any]) -> str:
+    """보관함 안 같은 글 판정 키 — 재시도가 같은 글을 두 번 보관하지 않게 한다."""
+    raw = json.dumps(
+        [method, str(chat_id), str(params.get("text") or ""), str(params.get("reply_markup") or "")],
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
 def split_by_utf16_budget(text: str, budget: int) -> list[str]:
     """Split ``text`` into chunks each ≤ ``budget`` UTF-16 code units.
 
@@ -7790,6 +8025,175 @@ class TelegramClient:
         # (테스트가 tmp 디렉토리로 격리할 수 있게).
         self.state_dir = state_dir or Path(os.environ.get("CLB_STATE_DIR", "~/.claude/state")).expanduser()
         self.language = Language(self.state_dir, default="en", env_prefix="CLB", state_name="claude-bridge-language.json")
+        # T-261206-143: 쿨다운 보관함. 브릿지가 attach_flood_outbox() 로 기존 outbox 파일을 붙이면
+        #   디스크에 남고(재시작에도 산다), 안 붙이면 프로세스 메모리에만 둔다. 비우기 스레드도
+        #   브릿지가 붙일 때만 켠다 — 단독 클라이언트(시험·도구)가 스레드를 남기지 않게.
+        self.flood_outbox: "Outbox | None" = None
+        self.flood_flusher_autostart = False
+        self._flood_lock = threading.RLock()
+        self._flood_held_memory: list[dict[str, Any]] = []
+        self._flood_flushed: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._flood_last_flush_at = 0.0
+        self._flood_flusher: threading.Thread | None = None
+        self._flood_token_env = ""
+
+    # ── T-261206-143 쿨다운 문 ─────────────────────────────────────────────
+    def flood_token_env(self) -> str:
+        if not self._flood_token_env:
+            self._flood_token_env = bridge_flood_token_env()
+        return self._flood_token_env
+
+    def flood_cooldown_left(self, chat_id: object = None, *, now: float | None = None) -> float | None:
+        """None = 쿨다운 아님. 감속기 스탬프(만기 지나면 자멸)를 그대로 읽는다."""
+        if not flood_gate_enabled():
+            return None
+        chat = str(chat_id or self.chat_id)
+        try:
+            return telegram_send_throttle.cooldown_remaining(self.flood_token_env(), chat, now=now)
+        except Exception:  # noqa: BLE001 - 상태 파일 이상은 평시로 (fail-open)
+            return None
+
+    def _flood_arm(self, chat_id: object, retry_after: float) -> None:
+        chat = str(chat_id or self.chat_id)
+        try:
+            telegram_send_throttle.cooldown_arm(
+                self.flood_token_env(), chat, float(retry_after) + FLOOD_GATE_ARM_MARGIN_SECONDS
+            )
+        except Exception as exc:  # noqa: BLE001 - 스탬프 실패가 발신 판정을 바꾸지 않는다
+            log("TGERR", f"flood cooldown arm failed: {type(exc).__name__}")
+
+    def attach_flood_outbox(self, outbox: "Outbox") -> None:
+        self.flood_outbox = outbox
+        self.flood_flusher_autostart = True
+        if self.flood_held_entries():
+            self.ensure_flood_flusher()
+
+    def flood_held_entries(self) -> list[dict[str, Any]]:
+        if self.flood_outbox is not None:
+            return self.flood_outbox.held_entries()
+        with self._flood_lock:
+            return list(self._flood_held_memory)
+
+    def _flood_hold(self, key: str, method: str, chat: str, params: dict[str, Any], bypass_mesh_cutover: bool) -> None:
+        entry = {
+            "key": key, "method": method, "chat_id": chat, "params": params,
+            "bypass_mesh_cutover": bool(bypass_mesh_cutover), "held_at": time.time(),
+        }
+        if self.flood_outbox is not None:
+            added = self.flood_outbox.hold(entry, FLOOD_GATE_HELD_MAX_ENTRIES)
+        else:
+            with self._flood_lock:
+                added = not any(row.get("key") == key for row in self._flood_held_memory)
+                if added:
+                    self._flood_held_memory.append(entry)
+                    del self._flood_held_memory[:-FLOOD_GATE_HELD_MAX_ENTRIES]
+        if added:
+            log("FLOOD", f"held {method} until cooldown ends (held={len(self.flood_held_entries())})")
+        self.ensure_flood_flusher()
+
+    def _flood_release(self, key: str) -> None:
+        if self.flood_outbox is not None:
+            self.flood_outbox.release_held(key)
+            return
+        with self._flood_lock:
+            self._flood_held_memory = [row for row in self._flood_held_memory if row.get("key") != key]
+
+    def _flood_held_payload(self, method: str, left: float | None) -> dict[str, Any]:
+        self.last_send_error = FLOOD_GATE_HELD
+        return {
+            "ok": False, "error_code": 429, "delivery": FLOOD_GATE_HELD,
+            "description": f"flood cooldown: {method} held ({int(left or 0)}s left)", "result": {},
+        }
+
+    def _flood_gate(
+        self, method: str, params: dict[str, Any], *, bypass_mesh_cutover: bool, drop_class: bool,
+    ) -> dict[str, Any] | None:
+        """쿨다운 중이면 API 를 부르지 않는다. None = 통과."""
+        if method in FLOOD_GATE_EXEMPT_METHODS or not flood_gate_enabled():
+            return None
+        chat = str(params.get("chat_id") or self.chat_id)
+        key = flood_hold_key(method, chat, params)
+        now = time.time()
+        with self._flood_lock:
+            for old_key in [k for k, (at, _) in self._flood_flushed.items() if now - at > FLOOD_GATE_FLUSHED_MEMORY_SECONDS]:
+                self._flood_flushed.pop(old_key, None)
+            flushed = self._flood_flushed.get(key)
+        if flushed is not None:
+            # 비우기가 이미 보낸 글을 호출부가 늦게 재시도한 경우 — 다시 보내지 않고 그 결과를 준다.
+            return flushed[1]
+        left = self.flood_cooldown_left(chat)
+        queued = any(row.get("key") == key for row in self.flood_held_entries())
+        if left is None and not queued:
+            return None
+        holdable = method == "sendMessage" and not drop_class and not params.get("disable_notification")
+        if holdable:
+            self._flood_hold(key, method, chat, dict(params), bypass_mesh_cutover)
+            return self._flood_held_payload(method, left)
+        log("FLOOD", f"skip {method} during flood cooldown ({int(left or 0)}s left)")
+        self.last_send_error = FLOOD_GATE_DROPPED
+        return {
+            "ok": False, "error_code": 429, "delivery": FLOOD_GATE_DROPPED,
+            "description": f"flood cooldown: {method} skipped", "result": {},
+        }
+
+    def ensure_flood_flusher(self) -> None:
+        if not self.flood_flusher_autostart:
+            return
+        with self._flood_lock:
+            if self._flood_flusher is not None and self._flood_flusher.is_alive():
+                return
+            thread = threading.Thread(target=self._flood_flush_loop, name="clb-flood-flush", daemon=True)
+            self._flood_flusher = thread
+        thread.start()
+
+    def _flood_flush_loop(self) -> None:
+        while True:
+            try:
+                wait = self.flush_flood_held()
+            except Exception as exc:  # noqa: BLE001 - 비우기 한 걸음 실패가 스레드를 죽이지 않는다
+                log("FLOOD", f"flush step failed: {type(exc).__name__}")
+                wait = FLOOD_GATE_FLUSH_SPACING_SECONDS
+            if wait is None:
+                return
+            time.sleep(max(0.5, min(float(wait), 60.0)))
+
+    def flush_flood_held(self, now: float | None = None) -> float | None:
+        """보관함에서 한 통만 낸다. 돌려주는 값 = 다음 걸음까지 기다릴 초, None = 다 비움."""
+        now = time.time() if now is None else now
+        entries = self.flood_held_entries()
+        if not entries:
+            return None
+        entry = entries[0]
+        key = str(entry.get("key") or "")
+        if now - float(entry.get("held_at") or 0) > FLOOD_GATE_HELD_MAX_AGE_SECONDS:
+            self._flood_release(key)
+            log("FLOOD", f"dropped stale held {entry.get('method')} (>24h)")
+            return 0.0
+        left = self.flood_cooldown_left(entry.get("chat_id"), now=now)
+        if left is not None:
+            return left
+        since = now - self._flood_last_flush_at
+        if since < FLOOD_GATE_FLUSH_SPACING_SECONDS:
+            return FLOOD_GATE_FLUSH_SPACING_SECONDS - since
+        params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
+        payload = self.call(
+            str(entry.get("method") or "sendMessage"),
+            bypass_mesh_cutover=bool(entry.get("bypass_mesh_cutover")),
+            _flood_flush=True,
+            **params,
+        )
+        if isinstance(payload, dict) and payload.get("delivery") == FLOOD_GATE_HELD:
+            # 비우는 중 다시 긴 429 — 글은 보관함에 남기고 새 만기까지 기다린다.
+            return self.flood_cooldown_left(entry.get("chat_id")) or FLOOD_GATE_FLUSH_SPACING_SECONDS
+        self._flood_last_flush_at = now
+        self._flood_release(key)
+        if isinstance(payload, dict) and payload.get("ok"):
+            with self._flood_lock:
+                self._flood_flushed[key] = (time.time(), payload)
+            log("FLOOD", f"flushed held {entry.get('method')} (left={len(self.flood_held_entries())})")
+        else:
+            log("FLOOD", f"held {entry.get('method')} send failed after cooldown; not retried")
+        return FLOOD_GATE_FLUSH_SPACING_SECONDS if self.flood_held_entries() else None
 
     def tr(self, source: str, **values: object) -> str:
         return translate(source, getattr(getattr(self, "language", None), "code", ""), **values)
@@ -7815,8 +8219,12 @@ class TelegramClient:
         _choice_card: dict[str, Any] | None = None,
         _feedback_card: dict[str, Any] | None = None,
         _feedback_card_part: int | None = None,
+        _flood_flush: bool = False,
+        _flood_class: str | None = None,
         **params: Any,
     ) -> dict[str, Any] | None:
+        # T-261206-143: _flood_flush = 보관함 비우기가 부르는 호출(이미 버림 정책·문을 지난 글).
+        #   _flood_class="drop" = 쿨다운 중 보관하지 않고 버릴 장식 sendMessage(입력 중 눈 표시 등).
         # T-261004-016: _request_timeout/_attempts/_wait_on_flood 는 typing 처럼 짧은
         # 수명의 호출이 재시도·flood 대기로 다음 펄스를 붙잡지 않게 하는 문이다(코덱스 동형).
         # T-260902-007: Claude node room 7종 ops 는 Bot API·버스·bypass 전부 앞에서 끊는다.
@@ -7916,17 +8324,17 @@ class TelegramClient:
         feedback_part = (feedback_card_part_text(_feedback_card, _feedback_card_part, translate=self.tr)
                          if isinstance(_feedback_card, dict) and type(_feedback_card_part) is int else "")
         feedback_card = (
-            method == "sendMessage" and own_chat and isinstance(_feedback_card, dict)
+            method in {"sendMessage", "editMessageText"} and own_chat and isinstance(_feedback_card, dict)
             and (
                 (_feedback_card_part is None
                  and params.get("text") == self.with_emoji_prefix(feedback_card_text(_feedback_card, translate=self.tr))
                  and params.get("reply_markup") == json.dumps(
                      {"inline_keyboard": feedback_card_keyboard(_feedback_card, translate=self.tr)}, ensure_ascii=False))
-                or (bool(feedback_part) and "reply_markup" not in params
+                or (bool(feedback_part) and method == "sendMessage" and "reply_markup" not in params
                     and params.get("text") == self.with_emoji_prefix(feedback_part))
             )
         )
-        if not (card_completion or user_reply or native_final_reply or user_flow_update or permission_card or workspace_trust_card or handoff_card or choice_card or question_card or question_card_part or feedback_card) and claude_node_room_outbound_should_drop(method, params.get("chat_id"), params.get("text") or ""):
+        if not _flood_flush and not (card_completion or user_reply or native_final_reply or user_flow_update or permission_card or workspace_trust_card or handoff_card or choice_card or question_card or question_card_part or feedback_card) and claude_node_room_outbound_should_drop(method, params.get("chat_id"), params.get("text") or ""):
             # 버림을 브릿지 로그에도 남긴다 — 종전엔 원장에만 남아 로그는 호출부의 「sent」만 보였다.
             log("DROP", f"{method} kind={classify_claude_ops_outbound(params.get('text') or '')} "
                         f"buttons={int(reply_markup_has_buttons(params.get('reply_markup')))} own_chat={int(own_chat)}")
@@ -7939,6 +8347,14 @@ class TelegramClient:
                 message_id=params.get("message_id"),
             )
             return claude_node_room_outbound_drop_payload()
+        # T-261206-143: 쿨다운 문 — 네트워크(버스·직송) 앞. 버림 정책(호출 0)은 그 앞에 둔다:
+        #   어차피 버릴 글을 보관했다가 몇 시간 뒤 내보내지 않게.
+        if not _flood_flush:
+            gated = self._flood_gate(
+                method, params, bypass_mesh_cutover=bypass_mesh_cutover, drop_class=_flood_class == "drop",
+            )
+            if gated is not None:
+                return gated
         # bypass_mesh_cutover 는 §7 승인 카드 마감 전용 좁은 문이다 (T-260725-078).
         # 카드 발신은 mesh-event-emit 이 발신 노드 봇 토큰으로 직접 Bot API 를 때리므로
         # 같은 카드의 edit 도 같은 봇·같은 경로여야 한다. 버스로 보내면 이벤트가
@@ -8010,6 +8426,25 @@ class TelegramClient:
                     return payload
                 if exc.code == 409:
                     raise TelegramHTTPError(method, exc.code, body) from exc
+                if exc.code == 429 and flood_gate_enabled():
+                    # T-261206-143: 어떤 메서드든 429 는 retry_after 전체(+2초)를 공유 스탬프에 남긴다.
+                    #   61초를 넘으면 잠자지 않고 바로 돌려준다(호출 스레드를 붙잡지 않음). 받기·조회
+                    #   (getUpdates 등)는 자기 retry_after 대로 아래 기존 대기를 그대로 쓴다.
+                    retry_after = telegram_retry_after_seconds(body, exc.headers)
+                    self._flood_arm(params.get("chat_id"), retry_after)
+                    if retry_after > TELEGRAM_FLOOD_WAIT_CAP_SECONDS and method not in FLOOD_GATE_EXEMPT_METHODS:
+                        log("TGERR", f"{method} 429 flood retry_after={retry_after:.0f}s; cooldown armed, not sleeping")
+                        mesh_ledger_record(method, params.get("chat_id"), params.get("text"), None,
+                                           message_id=params.get("message_id"))
+                        if _flood_flush:
+                            return self._flood_held_payload(method, retry_after)
+                        if method == "sendMessage" and _flood_class != "drop" and not params.get("disable_notification"):
+                            chat = str(params.get("chat_id") or self.chat_id)
+                            self._flood_hold(flood_hold_key(method, chat, params), method, chat, dict(params),
+                                             bypass_mesh_cutover)
+                            return self._flood_held_payload(method, retry_after)
+                        self.last_send_error = redact_secret_fragments(f"HTTP 429 {body[:200]}")
+                        return None
                 if exc.code == 429 and _wait_on_flood and flood_waits < TELEGRAM_FLOOD_MAX_WAITS:
                     flood_waits += 1
                     wait = min(telegram_retry_after_seconds(body, exc.headers) + 1.0, TELEGRAM_FLOOD_WAIT_CAP_SECONDS)
@@ -8052,6 +8487,13 @@ class TelegramClient:
         file_field: str,
         file_path: Path,
     ) -> dict[str, Any] | None:
+        # T-261206-143: 파일 발신도 같은 쿨다운 문을 거친다. 파일은 보관하지 않는다(경로가 사라질 수 있음).
+        if flood_gate_enabled():
+            left = self.flood_cooldown_left(fields.get("chat_id"))
+            if left is not None:
+                log("FLOOD", f"skip {method} upload during flood cooldown ({int(left)}s left)")
+                self.last_send_error = FLOOD_GATE_DROPPED
+                return None
         boundary = "----clb" + secrets.token_hex(16)
         parts: list[bytes] = []
         for name, value in fields.items():
@@ -8088,6 +8530,12 @@ class TelegramClient:
                 return payload if isinstance(payload, dict) else None
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")
+                if exc.code == 429 and flood_gate_enabled():
+                    retry_after = telegram_retry_after_seconds(body, exc.headers)
+                    self._flood_arm(fields.get("chat_id"), retry_after)
+                    if retry_after > TELEGRAM_FLOOD_WAIT_CAP_SECONDS:
+                        log("TGERR", f"{method} upload 429 flood retry_after={retry_after:.0f}s; cooldown armed, not sleeping")
+                        return None
                 if exc.code == 429 and flood_waits < TELEGRAM_FLOOD_MAX_WAITS:
                     flood_waits += 1
                     wait = min(telegram_retry_after_seconds(body, exc.headers) + 1.0, TELEGRAM_FLOOD_WAIT_CAP_SECONDS)
@@ -8155,6 +8603,7 @@ class TelegramClient:
             params["allow_sending_without_reply"] = "true"
         payload = self.call(
             "sendMessage",
+            _flood_class="drop",
             **params,
         )
         result = payload.get("result") if isinstance(payload, dict) else None
@@ -8293,6 +8742,7 @@ class TelegramClient:
         *, _native_final_origin: NativeFinalOrigin | None = None,
     ) -> list[int] | None:
         message_ids: list[int] = []
+        held = False
         chunks = split_by_utf16_budget(text, self.chunk_size)
         for chunk in chunks:
             params: dict[str, Any] = {"chat_id": self.chat_id, "text": chunk}
@@ -8303,6 +8753,9 @@ class TelegramClient:
                 "sendMessage", _user_reply_to_message_id=reply_to_message_id,
                 _native_final_origin=_native_final_origin, **params,
             )
+            if isinstance(payload, dict) and payload.get("delivery") == FLOOD_GATE_HELD:
+                held = True  # T-261206-143: 보관함이 만기 뒤 보낸다. 남은 조각도 이어서 보관한다.
+                continue
             if payload and payload.get("error_code") == "mesh_route_retired":
                 raise MeshRouteRetiredError(str(payload.get("description") or "mesh route retired"))
             if not payload or not payload.get("ok"):
@@ -8315,6 +8768,9 @@ class TelegramClient:
             else:
                 self.last_send_error = str(payload.get("delivery") or "Telegram returned no confirmed message ID")
                 return None
+        if held:
+            # 받아 둠 = 실패(None)가 아니다. 확인된 번호만 돌려준다(모두 보관이면 빈 목록).
+            self.last_send_error = FLOOD_GATE_HELD
         return message_ids
 
     # T-260812-008 — 추천답변 버블 언어 게이트. PR#1726 의 발신면 전수 열거표에서
@@ -8368,6 +8824,7 @@ class TelegramClient:
         _handoff_origin: HandoffCardOrigin | None = None,
     ) -> list[int] | None:
         message_ids: list[int] = []
+        held = False
         reply_origin = (
             _user_reply_to_message_id
             if _user_reply_to_message_id is not None else reply_to_message_id
@@ -8394,6 +8851,9 @@ class TelegramClient:
                 "sendMessage", _user_reply_to_message_id=reply_origin,
                 _native_final_origin=_native_final_origin, _handoff_origin=_handoff_origin, **params,
             )
+            if isinstance(payload, dict) and payload.get("delivery") == FLOOD_GATE_HELD:
+                held = True  # T-261206-143: 보관함이 만기 뒤 보낸다. 남은 조각도 이어서 보관한다.
+                continue
             if payload and payload.get("error_code") == "mesh_route_retired":
                 raise MeshRouteRetiredError(str(payload.get("description") or "mesh route retired"))
             if not payload or not payload.get("ok"):
@@ -8406,6 +8866,9 @@ class TelegramClient:
             else:
                 self.last_send_error = str(payload.get("delivery") or "Telegram returned no confirmed message ID")
                 return None
+        if held:
+            # 받아 둠 = 실패(None)가 아니다. 확인된 번호만 돌려준다(모두 보관이면 빈 목록).
+            self.last_send_error = FLOOD_GATE_HELD
         return message_ids
 
     def send_photo(self, path: Path, caption: str = "", reply_to_message_id: int | None = None) -> list[int] | None:
@@ -8553,6 +9016,10 @@ def cursor_offset_for_state(state: dict[str, Any] | None, identity: SessionIdent
 #   시간창이 이상해도 전량 재판독(카드 폭주)이 불가능하게. 둘 중 먼저 걸리는 쪽이 이긴다.
 SESSION_ROTATION_LOOKBACK_SECONDS = 120.0
 SESSION_ROTATION_LOOKBACK_MAX_BYTES = 256 * 1024
+# T-261207-001: 기다리던 새 기록 파일의 첫 발견 때 되감기 상한. 이 파일은 통째로 대기 시작 뒤에
+#   생겼지만 첫 입력 뒤에 세션 시작 문맥 첨부가 붙는다(12/06 실측 약 25만 바이트 — 256KB
+#   상한에 2만 바이트 차). 옛 대화(재개)는 시간창이 거른다. 상한은 시각이 이상할 때의 폭주 방지선.
+SESSION_PENDING_CREATED_LOOKBACK_MAX_BYTES = 2 * 1024 * 1024
 
 # T-261029-019: 같은 pane 의 사이드카 후보 둘의 기록 mtime 이 이 창 안으로 비슷하면 마지막
 #   쓰기(mtime)가 아니라 SessionStart 사이드카가 더 최근에 적은 쪽을 고른다.
@@ -11046,6 +11513,36 @@ class Outbox:
         payload = read_json(path) or {}
         sent = payload.get("sent")
         self.sent: dict[str, Any] = sent if isinstance(sent, dict) else {}
+        # T-261206-143: 429 쿨다운 동안 보관한 발신(TelegramClient 쿨다운 문). 비어 있으면 파일에 안 쓴다.
+        held = payload.get("held")
+        self.held: list[dict[str, Any]] = [row for row in held if isinstance(row, dict)] if isinstance(held, list) else []
+
+    def _write_locked(self) -> None:
+        payload: dict[str, Any] = {"sent": self.sent}
+        if self.held:
+            payload["held"] = self.held
+        write_json_atomic(self.path, payload)
+
+    def hold(self, entry: dict[str, Any], max_entries: int = 200) -> bool:
+        with self.lock:
+            if any(row.get("key") == entry.get("key") for row in self.held):
+                return False
+            self.held.append(entry)
+            del self.held[:-max_entries]
+            self._write_locked()
+            return True
+
+    def held_entries(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return list(self.held)
+
+    def release_held(self, key: str) -> None:
+        with self.lock:
+            kept = [row for row in self.held if row.get("key") != key]
+            if len(kept) == len(self.held):
+                return
+            self.held = kept
+            self._write_locked()
 
     def contains(self, key: str) -> bool:
         with self.lock:
@@ -11074,20 +11571,20 @@ class Outbox:
         with self.lock:
             self.sent[key] = {"ts": time.time(), "status": "sending", "attempts": attempts}
             self.trim_locked()
-            write_json_atomic(self.path, {"sent": self.sent})
+            self._write_locked()
 
     def mark_sent(self, key: str, sent_message_ids: list[int]) -> None:
         with self.lock:
             self.sent[key] = {"ts": time.time(), "status": "sent", "sent_message_ids": sent_message_ids}
             self.trim_locked()
-            write_json_atomic(self.path, {"sent": self.sent})
+            self._write_locked()
 
     def forget(self, key: str) -> None:
         with self.lock:
             if key not in self.sent:
                 return
             self.sent.pop(key, None)
-            write_json_atomic(self.path, {"sent": self.sent})
+            self._write_locked()
 
 
 def acquire_process_file_lock(
@@ -11470,6 +11967,13 @@ class Bridge:
         self.stale_release_suppressed = 0          # 억제된 건수 — 절대 버리지 않는다
         self.stale_release_notice_times: list[float] = []
         self.outbox = Outbox(config.outbox_path, config.outbox_max_entries)
+        # T-261206-143: 429 쿨다운 보관함 = 같은 outbox 파일. 재시작 전에 보관한 글이 있으면 비우기를 다시 건다.
+        attach_flood_outbox = getattr(self.telegram, "attach_flood_outbox", None)
+        if callable(attach_flood_outbox):
+            try:
+                attach_flood_outbox(self.outbox)
+            except Exception as exc:  # noqa: BLE001 - 보관함 연결 실패가 기동을 막지 않는다
+                log("FLOOD", f"flood outbox attach failed: {type(exc).__name__}")
         # Public progress uses the same transcript cursor/outbox as final replies.
         self.public_progress_origin: dict[str, Any] | None = None
         self.public_progress_baseline_at = time.time()
@@ -11523,7 +12027,13 @@ class Bridge:
         self.session_binding: ClaudeSessionBinding | None = None
         self.session_identity: SessionIdentity | None = None
         self.session_pos = 0
+        # T-261207-001: 아직 없던 기록 파일을 기다린 사실. 대기 연결(session_binding)은 정리 경로가
+        #   조용히 지울 수 있어 따로 둔다 — 지워진 뒤 첫 발견을 재기동(파일 끝)으로 읽으면 첫 입력이 빠진다.
+        self.pending_transcript_path: Path | None = None
         self.parent_map: dict[str, str | None] = {}
+        # T-261201-068: 마지막으로 본 본 대화 end_turn 답(보이는 글 있음)의 uuid — drain_queue 가
+        #   「이 대기 건을 받은 턴은 이미 끝났다」를 부모 사슬로 판정하는 기준점.
+        self.last_end_turn_uuid = ""
         # T-261108-018: 압축 요약 user 레코드 uuid — 경계 목록엔 들어가지만 사람 입력이 아니다.
         self.compact_summary_uuids: set[str] = set()
         self.native_queue_nonce_by_timestamp: dict[str, str] = {}
@@ -12636,6 +13146,42 @@ class Bridge:
                     )
         return True
 
+    def handle_phone_end_callback(self, callback: dict[str, Any]) -> bool:
+        """전화 도우미 통화 「📵 통화 종료」 단추 (T-261125-037). 처리 본체는 phone_end_signal().
+
+        사용자 본인 채팅·본인 누름만 받는다(승인 단추와 같은 인식 판정). 메시지는 고치지 않는다 —
+        실시간 전달 감시기가 owner-end 를 보고 고친다. 답(answerCallbackQuery) 말고 발신은 없다.
+        """
+        data = str(callback.get("data") or "")
+        if not data.startswith(f"{PHONE_END_CALLBACK_PREFIX}::"):
+            return False
+        message = callback.get("message") if isinstance(callback.get("message"), dict) else {}
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        sender = callback.get("from") if isinstance(callback.get("from"), dict) else {}
+        sender_id = str(sender.get("id") or "")
+        # 공개판은 이 설정을 빼고 내보낸다 — 없으면 아무도 못 누른다.
+        allowed_user = str(getattr(self.config, "ack_veto_allowed_user_id", "") or "")
+        if (
+            not allowed_user
+            or not approval_callback_chat_allowed(chat, allowed_user)
+            or sender_id != allowed_user
+        ):
+            outcome, toast = "denied", PHONE_END_TOAST_UNKNOWN
+        else:
+            try:
+                outcome, toast = phone_end_signal(data)
+            except Exception as exc:  # noqa: BLE001 - 단추 하나가 받기 반복문을 죽이면 안 된다.
+                outcome, toast = f"error:{type(exc).__name__}", PHONE_END_TOAST_FAILED
+        # 통화 본문·번호·폴더 이름(연락처 이름이 들어갈 수 있음)은 남기지 않는다.
+        log("PHONE", f"end button outcome={outcome}")
+        callback_query_id = str(callback.get("id") or "")
+        if callback_query_id:
+            try:
+                self.telegram.call("answerCallbackQuery", callback_query_id=callback_query_id, text=toast)
+            except Exception as exc:  # noqa: BLE001
+                log("PHONE", f"answerCallbackQuery failed: {type(exc).__name__}")
+        return True
+
     def handle_suggested_callback(self, callback: dict[str, Any]) -> bool:
         data = str(callback.get("data") or "")
         if not data.startswith(f"{SUGGESTED_LOOP_CALLBACK}::"):
@@ -12943,7 +13489,9 @@ class Bridge:
         except Exception as exc:  # noqa: BLE001
             log("STOP", f"persist_state before stop failed (non-fatal): {exc}")
 
-    def load_state_for_identity(self, identity: SessionIdentity, rotated: bool = False) -> None:
+    def load_state_for_identity(
+        self, identity: SessionIdentity, rotated: bool = False, created_under_watch: bool = False,
+    ) -> None:
         state = read_json(self.config.state_path)
         pending = (state or {}).get("pending_flow_closures", [])
         if isinstance(pending, list):
@@ -13021,8 +13569,11 @@ class Bridge:
             # 회전 직전에 기록된 주입 프롬프트를 놓치지 않도록 시간창만큼만 되감는다.
             # 브릿지 재기동(첫 바인딩)은 이 갈래로 안 온다 — CLB_START_AT_END 의 기존 의미
             # ("재기동 시 과거 미발송") 보존.
+            # T-261207-001: 기다리던 새 파일은 세션 시작 문맥이 첫 입력 뒤에 붙어 상한을 넓힌다.
             self.session_pos = session_rotation_start_offset(
-                identity.path, identity.size, time.time()
+                identity.path, identity.size, time.time(),
+                max_bytes=(SESSION_PENDING_CREATED_LOOKBACK_MAX_BYTES if created_under_watch
+                           else SESSION_ROTATION_LOOKBACK_MAX_BYTES),
             )
         else:
             self.session_pos = identity.size
@@ -13245,14 +13796,26 @@ class Bridge:
             if identity is None:
                 self.session_identity = None
                 self.session_pos = 0
+                self.pending_transcript_path = binding.transcript_path
                 log("SESSION", f"waiting for transcript {binding.transcript_path}")
             else:
                 self.session_identity = identity
                 # previous 가 있으면 = 이 프로세스가 살아 있는 채로 갈아탄 것 = 세션 회전.
                 # previous 가 None 이면 = 프로세스 첫 바인딩 = 재기동. 둘을 갈라야
                 # 회전 유실(T-260727-006)만 고치고 재기동 시 과거 폭주는 안 생긴다.
-                self.load_state_for_identity(identity, rotated=previous is not None)
-                log("SESSION", f"watching {binding.transcript_path} offset={self.session_pos}")
+                # T-261207-001: 단, 이 프로세스가 아직 없던 이 파일을 기다렸다면 파일 전체가 그 뒤에
+                #   생긴 것이다 — 대기 연결이 중간에 지워져 previous 가 None 이어도 재기동이 아니다.
+                created_under_watch = self.take_pending_transcript(binding.transcript_path)
+                self.load_state_for_identity(
+                    identity,
+                    rotated=previous is not None or created_under_watch,
+                    created_under_watch=created_under_watch,
+                )
+                log(
+                    "SESSION",
+                    f"watching {binding.transcript_path} offset={self.session_pos}"
+                    + (" (created under watch)" if created_under_watch else ""),
+                )
             self.persist_state()
             self.write_egress_sidecar()
         elif identity is None:
@@ -13260,6 +13823,19 @@ class Bridge:
         else:
             self.session_identity = identity  # 동일 파일 성장 — size 캐시만 갱신, 재로드 없음
         return binding
+
+    def take_pending_transcript(self, transcript_path: Path) -> bool:
+        """기다리던 기록 파일을 처음 찾았는지 — 맞으면 표시를 지우고 True (T-261207-001)."""
+        pending = getattr(self, "pending_transcript_path", None)
+        if pending is None:
+            return False
+        try:
+            same = pending.resolve() == transcript_path.resolve()
+        except OSError:
+            same = pending == transcript_path
+        if same:
+            self.pending_transcript_path = None
+        return same
 
     def rebind_candidate_is_stale(self, previous, candidate) -> bool:
         """리바인드 후보 transcript 가 현행보다 한참(120s+) 낡았는지 — 낡았으면 유령.
@@ -13895,6 +14471,8 @@ class Bridge:
                         self.session_binding = None
                         self.session_identity = None
                         self.session_pos = 0
+                        # T-261207-001: 조용한 해제였다 — 새 세션 첫 입력 누락 추적용 1줄.
+                        log("SESSION", f"binding cleared reason=busy_state_stat_missing {binding.transcript_path.name}")
         if screen is None:
             return "hook_blocked"
         if screen_has_approval_wait(screen):
@@ -14434,14 +15012,31 @@ class Bridge:
             return ""
         return f"session_idle_since={idle_since:.0f} idle_age={int(idle_age)}s delivered_at={delivered_at:.0f}"
 
-    def close_busy_inject_consumed(self, item: QueueItem, evidence: str) -> bool:
+    def busy_inject_landed_in_ended_turn(self, item: QueueItem) -> str:
+        """T-261201-068 — 승격 직전 판정: 이 건이 착지한 턴이 이미 끝났으면 사유 문자열, 아니면 ''.
+
+        증거 = 마지막으로 본 end_turn 답의 부모 사슬에 이 건의 착지 기록(user_uuid)이 있다. 진행 중
+        턴에 끼어들어 그 턴 안에서 첨부로 소비됐거나, 제 턴을 이미 마친 건이다. 이런 건을 다음 활성 턴의
+        주인으로 올리면 그 뒤 다른 질문의 답이 이 메시지의 답장으로 간다(2026-12-01 22:28 macOS 노드 — 답이
+        한 칸씩 밀림). 네이티브 큐에 남아 다음 턴을 열 건은 착지 기록이 그 end_turn 뒤라 걸리지 않는다.
+        """
+        end_uuid = getattr(self, "last_end_turn_uuid", "")
+        if not item.busy_injected or not item.user_uuid or not end_uuid:
+            return ""
+        if not self.reply_chain_contains(end_uuid, item.user_uuid):
+            return ""
+        return f"landed={item.user_uuid} ended_turn={end_uuid}"
+
+    def close_busy_inject_consumed(self, item: QueueItem, evidence: str, *, remember_orphan: bool = True) -> bool:
         """승격된 직후의 active_turn 을 typing 없이 stale_released(requeued=False) 로 닫는다."""
         with self.lock:
             active = self.active_turn
             if active is None or active.queue_id != item.queue_id:
                 return False
             # 소유권을 놓은 뒤 늦게 오는 진짜 답장은 고아 귀속(T-260809-016)으로 받는다.
-            self._remember_orphaned_confirmed_turn(active)
+            # T-261201-068: 착지한 턴이 끝난 건은 늦게 올 답이 없다 — 고아로 두면 뒤 답이 또 이 메시지로 간다.
+            if remember_orphan:
+                self._remember_orphaned_confirmed_turn(active)
             self.active_turn = None
         self.stop_typing()
         delivered_at = max(float(item.native_queue_seen_at or 0.0), float(item.user_seen_at or 0.0))
@@ -15089,9 +15684,13 @@ class Bridge:
         """T-261118-074: 진행 중 턴에 끼어든 사람 메시지면 notify 로 바로 답하라는 안내, 아니면 ''."""
         if not item.busy_injected or item.auto_origin:
             return ""
-        if self.language_code() == "en":
-            return MID_TURN_NOTIFY_CONTEXT_EN
-        return MID_TURN_NOTIFY_CONTEXT_KO
+        template = MID_TURN_NOTIFY_CONTEXT_EN if self.language_code() == "en" else MID_TURN_NOTIFY_CONTEXT_KO
+        # T-261201-068: 답장 대상은 이 메시지다. 음성 턴은 최종 답 경로처럼 답장을 달지 않는다.
+        reply_to = (
+            f" --reply-to {item.message_id}"
+            if type(item.message_id) is int and item.message_id > 0 and item.source != "voice" else ""
+        )
+        return template.format(reply_to=reply_to)
 
     def write_envelope_sidecar(self, item: QueueItem, *, visible_prompt: str) -> None:
         now = time.time()
@@ -15593,7 +16192,8 @@ class Bridge:
             try:
                 binding = getattr(self, "session_binding", None)
                 transcript = getattr(binding, "transcript_path", None) if binding else None
-                origin = approval_origin(transcript, parsed.get("context")) if transcript else None
+                origin = (approval_origin(transcript, parsed.get("context_full") or parsed.get("context"))
+                          if transcript else None)
             except Exception as exc:  # noqa: BLE001
                 log("CHOICE", f"approval origin lookup failed: {type(exc).__name__}")
             parsed["hints"] = approval_hints(parsed, origin)
@@ -15860,6 +16460,7 @@ class Bridge:
         if tick - getattr(self, "feedback_scan_at", 0.0) >= feedback_scan_seconds():
             self.feedback_scan_at = tick
             self.scan_feedback_drafts()
+        self.service_queued_feedback_send(screen)
         pending = [card for card in getattr(self, "feedback_cards", [])
                    if card.get("completion") and not card.get("edited")]
         now = time.time() if pending else 0.0
@@ -15877,7 +16478,7 @@ class Bridge:
             return
         present = {draft["draft_id"] for draft in drafts}
         for card in list(getattr(self, "feedback_cards", [])):
-            if (card.get("kind") == "notice" and card.get("state") == "open"
+            if (card.get("kind") == "notice" and card.get("state") in {"open", "queued"}
                     and (card.get("draft") or {}).get("draft_id") not in present):
                 self.finish_feedback_card(card, self.tr(FEEDBACK_GONE_TEXT), "gone")
         failures = getattr(self, "feedback_failures", {})
@@ -15994,8 +16595,14 @@ class Bridge:
         card = next((item for item in getattr(self, "feedback_cards", [])
                      if len(parts) == 3 and item.get("message_id") == message.get("message_id")
                      and item.get("token") == parts[1]), None)
+        log("FEEDBACK", f"button action={parts[2] if len(parts) == 3 else '?'} message_id={message.get('message_id')} "
+                        f"kind={(card or {}).get('kind')} state={(card or {}).get('state')}")
         if card is None:
             toast = self.tr("이전 피드백 버튼이에요. 새 카드에서 골라 주세요.")
+        elif card.get("state") == "queued":
+            # 카드 고쳐 쓰기가 실패하면 옛 단추(보내기·나중에)가 남는다 — 「나중에」도 취소로 받는다.
+            toast = (self.cancel_queued_feedback_send(card) if parts[2] in {"cancel", "later"}
+                     else self.tr("이미 보내기를 기다리는 중이에요. 터미널이 쉬면 보낼게요."))
         elif card.get("state") != "open":
             toast = self.tr("이미 처리한 버튼이에요. 카드의 결과를 확인해 주세요.")
         else:
@@ -16293,6 +16900,103 @@ class Bridge:
         self.finish_feedback_card(card, self.tr(FEEDBACK_UNCONFIRMED_TEXT) + tail, "unconfirmed")
         return self.tr("보냈는지 확인하지 못했어요")
 
+    def refresh_feedback_card(self, card: dict[str, Any]) -> None:
+        """열린 카드의 본문·버튼을 지금 상태로 고쳐 쓴다(기다림 표시). 실패해도 상태는 그대로 둔다 (T-261129-022)."""
+        prefix = getattr(self.telegram, "with_emoji_prefix", lambda value, **_kw: value)
+        try:
+            self.telegram.call(
+                "editMessageText", chat_id=self.config.chat_id, message_id=card["message_id"],
+                text=prefix(feedback_card_text(card, translate=self.tr)),
+                reply_markup=json.dumps({"inline_keyboard": feedback_card_keyboard(card, translate=self.tr)},
+                                        ensure_ascii=False),
+                _feedback_card=card, _request_timeout=10, _attempts=1, _wait_on_flood=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("FEEDBACK", f"card refresh failed kind={card.get('kind')} error={type(exc).__name__}")
+
+    def queue_feedback_notice_send(self, card: dict[str, Any]) -> str:
+        """터미널이 일하는 중에 누른 알림 카드 보내기 → 기다림. 쉬는 순간 service_queued_feedback_send 가 보낸다."""
+        card.update(state="queued", queued_at=time.time())
+        self.persist_feedback_state()
+        log("FEEDBACK", f"notice send queued: terminal busy message_id={card.get('message_id')}")
+        self.refresh_feedback_card(card)
+        return self.tr("터미널이 쉬면 보낼게요")
+
+    def cancel_queued_feedback_send(self, card: dict[str, Any]) -> str:
+        self.finish_feedback_card(card, self.tr(FEEDBACK_QUEUE_CANCELLED_TEXT), "cancelled")
+        return self.tr("보내기를 취소했어요")
+
+    def service_queued_feedback_send(self, screen: str | None) -> None:
+        """기다림 카드를 보낸다. 같은 초안의 상자가 떠 있으면 그 상자로, 입력줄이 쉬면 /feedback 창으로 (T-261129-022).
+
+        다른 피드백 창·다른 초안 상자·일하는 중·쓰던 글·보내기 결과 확인 대기 중에는 키를 누르지 않고 다음 바퀴를 기다린다.
+        한 바퀴에 한 장만 보낸다. 초안이 사라졌거나 기한(2시간)이 지난 기다림은 키 없이 닫는다.
+        """
+        queued = [item for item in getattr(self, "feedback_cards", [])
+                  if item.get("kind") == "notice" and item.get("state") == "queued"]
+        if not queued or screen is None:
+            return
+        now = time.time()
+        live = []
+        for card in queued:
+            if self.feedback_draft_by_id((card.get("draft") or {}).get("draft_id")) is None:
+                self.finish_feedback_card(card, self.tr(FEEDBACK_GONE_TEXT), "gone")
+            elif now - float(card.get("queued_at") or now) > FEEDBACK_QUEUE_MAX_SECONDS:
+                self.finish_feedback_card(card, self.tr(FEEDBACK_QUEUE_EXPIRED_TEXT), "expired")
+            else:
+                live.append(card)
+        if not live or now < getattr(self, "feedback_hold_until", 0.0):
+            return
+        parsed = parse_feedback_dialog(screen)
+        if parsed is not None:
+            if parsed["screen"] != "drafted":
+                return
+            boxes = [item for item in getattr(self, "feedback_cards", [])
+                     if item.get("kind") == "drafted" and item.get("state") == "open" and item.get("sendable")
+                     and item.get("signature") == parsed["signature"]]
+            pair = next(((card, box) for card in live for box in boxes
+                         if (box.get("draft") or {}).get("draft_id") == (card.get("draft") or {}).get("draft_id")), None)
+            if pair is None:
+                return
+            card, box = pair
+            log("FEEDBACK", f"queued notice send via drafted box message_id={card.get('message_id')}")
+            card.update(state="sending", sending_at=time.time())
+            self.persist_feedback_state()
+            try:
+                self.feedback_drive_drafted(box, "send")
+            except Exception as exc:  # noqa: BLE001 — 주기 점검이 브릿지를 멈추면 안 된다
+                log("FEEDBACK", f"queued drafted send failed error={type(exc).__name__}")
+                if box.get("state") == "sending":
+                    self.feedback_hold_until = time.time() + feedback_unconfirmed_hold_seconds()
+                    self.finish_feedback_card(box, self.tr(FEEDBACK_UNCONFIRMED_TEXT), "unconfirmed")
+            outcome = box.get("outcome") or "unconfirmed"
+            if outcome == "changed":
+                # 화면이 바뀌어 키를 하나도 안 눌렀다 — 기다림을 그대로 이어 간다.
+                card["state"] = "queued"
+                self.persist_feedback_state()
+                return
+            text = (self.tr("터미널 초안 상자에서 보냈어요. 영수증·결과는 상자 카드에 적었어요.") if outcome == "sent"
+                    else self.tr("터미널 초안 상자로 보내기를 시도했어요. 결과는 상자 카드를 확인해 주세요."))
+            self.finish_feedback_card(card, text, outcome)
+            return
+        if self.busy_state() != "idle":
+            return
+        if not self.feedback_composer_visible(screen) or composer_residual_text(screen):
+            return
+        card = live[0]
+        log("FEEDBACK", f"queued notice send: terminal idle message_id={card.get('message_id')}")
+        card["state"] = "open"
+        try:
+            self.feedback_drive_notice_send(card)
+        except Exception as exc:  # noqa: BLE001
+            log("FEEDBACK", f"queued notice send failed error={type(exc).__name__}")
+            if card.get("state") == "sending":
+                self.finish_feedback_card(card, self.tr(FEEDBACK_UNCONFIRMED_TEXT), "unconfirmed")
+                return
+        if card.get("state") == "open":
+            self.finish_feedback_card(card, self.tr("터미널 입력칸을 확인하지 못해 보내지 않았어요. 터미널을 확인해 주세요."),
+                                      "unsent")
+
     def feedback_drive_notice_send(self, card: dict[str, Any]) -> str:
         draft = self.feedback_draft_by_id((card.get("draft") or {}).get("draft_id"))
         if draft is None:
@@ -16301,7 +17005,7 @@ class Bridge:
         if screen_has_feedback_dialog(self.feedback_screen()):
             return self.tr("피드백 창이 이미 열려 있어요. 열린 창의 카드에서 골라 주세요.")
         if self.busy_state() != "idle":
-            return self.tr("터미널이 일하는 중이라 지금은 창을 열지 않았어요. 끝난 뒤 다시 눌러 주세요.")
+            return self.queue_feedback_notice_send(card)
         screen = self.feedback_screen()
         if not self.feedback_composer_visible(screen):
             return self.tr("터미널 입력칸이 안 보여서 창을 열지 않았어요. 터미널을 확인해 주세요.")
@@ -19346,6 +20050,12 @@ class Bridge:
                 f"nonce={item.nonce} update={item.update_id}",
             )
         if promoted_busy_injected:
+            # T-261201-068: 이 건이 착지한 턴이 이미 끝났으면(끝난 답의 부모 사슬에 착지 기록) 다음 턴의
+            # 주인이 아니다 — 올리면 뒤 답이 이 메시지의 답장으로 밀린다. 고아로도 남기지 않는다.
+            landed_evidence = self.busy_inject_landed_in_ended_turn(item)
+            if landed_evidence and self.close_busy_inject_consumed(item, landed_evidence, remember_orphan=False):
+                self.drain_queue()
+                return
             # T-261015-004: 앞 턴이 이 건을 이미 처리했으면(배달 확인 + 세션 json idle 전환이
             # 배달 뒤·N초 이상 + 열린 tool_use 없음) 승격·typing 없이 즉시 닫고, 남은 형제 건도
             # 같은 drain 안에서 이어 판정한다 — 한 틱에 한 건씩 닫으면 그만큼 장부가 늦는다.
@@ -20140,6 +20850,10 @@ class Bridge:
             if getattr(self.telegram, "last_suggested_reply_drop_reason", "") == "korean_gate":
                 log("SEND", f"suggested reply bubble dropped by 한국어 게이트 — 재시도 안 함 ({context})")
                 return None
+            if bubble_ids == [] and getattr(self.telegram, "last_send_error", "") == FLOOD_GATE_HELD:
+                # T-261206-143: 쿨다운 보관함이 만기 뒤 보낸다 — 재시도·실패 기록을 하지 않는다.
+                log("SEND", f"suggested reply bubble held for flood cooldown ({context})")
+                return None
             if attempt < attempts:
                 log("SEND", f"suggested reply bubble send failed; retry attempt={attempt} ({context})")
                 if backoff > 0:
@@ -20203,6 +20917,10 @@ class Bridge:
                 # T-260720-026 과 동일한 판단축: active 소유권이 이미 사라진 마감이라
                 # active=None + force_hold=True (노드발 auto-fire 방지, hold-all 과 무관하게 조임).
                 self.register_suggested_reply(None, parse_suggested_reply(raw_answer), raw_answer, force_hold=True)
+            return
+        if ids == [] and getattr(self.telegram, "last_send_error", "") == FLOOD_GATE_HELD:
+            # T-261206-143: 쿨다운 보관함이 만기 뒤 한 번 보낸다 — 대타 중계까지 하면 같은 답이 두 번 간다.
+            log("SEND", "orphaned final answer held for flood cooldown — no relay")
             return
         log("SEND", "orphaned final answer send unconfirmed — relaying via other-node bot")
         self.relay_final_answer_via_other_node_bot(delivered, attempts=1, send_error="orphaned_final_send_unconfirmed")
@@ -20673,6 +21391,9 @@ class Bridge:
         except Exception as exc:  # noqa: BLE001
             send_error = str(exc)
             sent_ids = None
+        # T-261206-143: 모두 쿨다운 보관함에 들어갔다(빈 목록 + 보관 표시). 보관함이 만기 뒤 한 번 보내므로
+        #   이 턴은 재시도·다른 봇 대타 중계 없이 닫는다 — 둘 다 같은 답을 두 번 보내게 만든다.
+        flood_held = sent_ids == [] and getattr(self.telegram, "last_send_error", "") == FLOOD_GATE_HELD
         unconfirmed_delivery = bool(sent_ids) and not isinstance(self.telegram, NullTelegramClient) and any(
             type(message_id) is not int or message_id <= 0 for message_id in sent_ids
         )
@@ -20685,7 +21406,9 @@ class Bridge:
         item = self.queue_item_for_active(active)
         if sent_ids is None:
             policy_drop = getattr(self.telegram, "last_send_error", "") == CLAUDE_OPS_OUTBOUND_DROP
-            terminal_send_failure = terminal_send_failure or policy_drop
+            terminal_send_failure = terminal_send_failure or policy_drop or flood_held
+            if flood_held:
+                send_error = FLOOD_GATE_HELD
             self.outbox.forget(key)
             with self.lock:
                 attempts = active.send_attempts
@@ -20700,7 +21423,7 @@ class Bridge:
                     send_error = getattr(self.telegram, "last_send_error", "") or send_error
                 send_error = redact_secret_fragments(send_error)
                 log("SEND", f"telegram send failed after {attempts} attempts: {send_error}; releasing active turn")
-                relay_landed = False if unconfirmed_delivery or policy_drop else self.relay_final_answer_via_other_node_bot(
+                relay_landed = False if unconfirmed_delivery or policy_drop or flood_held else self.relay_final_answer_via_other_node_bot(
                     answer, attempts=attempts, send_error=send_error
                 )
                 self.queue.append_status(
@@ -21230,6 +21953,14 @@ class Bridge:
                 self.outbox.mark_sent(stale_key, [])
             log("SEND", "public progress skipped (stale)")
             return
+        flood_left = getattr(self.telegram, "flood_cooldown_left", None)
+        flood_left = flood_left(self.config.chat_id) if callable(flood_left) else None
+        if isinstance(flood_left, (int, float)) and not isinstance(flood_left, bool) and flood_left > 0:
+            # T-261206-143: 쿨다운 중 공개 진행 글은 보관하지 않고 버린다(만기 뒤 몇 시간 묵은 진행 글 0).
+            for flood_key in (key, *bubble_keys):
+                self.outbox.mark_sent(flood_key, [])
+            log("SEND", f"public progress skipped (flood cooldown {int(flood_left)}s left)")
+            return
         if self.outbox.status(key) != "sent":
             if not text:
                 # 산문이 전혀 없으면 빈 메시지를 만들지 않고 복붙 버블만 보낸다(R-C8 4항).
@@ -21281,7 +22012,7 @@ class Bridge:
             self.recent_progress_copy = (time.monotonic(), list(bubbles), None, not dropped)
         elif progress_text_truncated(raw_text, text):
             # T-261024-021: 펜스 없는 스크립트도 진행 글은 두 문장으로 잘린다(제어 노드 2026-10-24 12:26
-            #   베리 재발신 승인 카드 — 894자 스크립트가 폰에 두 문장만 왔다). 잘린 산문은 전문을 카드에 싣는다.
+            #   전화 도우미 재발신 승인 카드 — 894자 스크립트가 폰에 두 문장만 왔다). 잘린 산문은 전문을 카드에 싣는다.
             self.recent_progress_copy = (time.monotonic(), [raw_text], "앞 글 전문:", False)
 
     def finish_synthetic_limit_turn(self, record: dict[str, Any]) -> bool:
@@ -21514,6 +22245,9 @@ class Bridge:
         if (message.get("stop_reason") == "end_turn" and record.get("isSidechain") is False
                 and not record.get("isMeta") and record.get("sessionId") == binding.session_id):
             self.pending_public_progress = []
+            # T-261201-068: 턴이 끝난 기준점. 생각만 담긴 조각은 보이는 답보다 먼저 오므로 세지 않는다.
+            if isinstance(record.get("uuid"), str) and record["uuid"] and content_text(content):
+                self.last_end_turn_uuid = record["uuid"]
         # T-261111-031: a synthetic limit error is stop_sequence, not end_turn.
         # End the active turn before public-progress can relay the English line.
         if self.finish_synthetic_limit_turn(record):
@@ -23183,6 +23917,7 @@ class Bridge:
                             self.session_binding = None
                             self.session_identity = None
                             self.session_pos = 0
+                            log("SESSION", "binding cleared reason=jsonl_file_not_found")  # T-261207-001
             self.stop_event.wait(0.5)
 
     def send_self_update_break_consent(self, latest: str, message: str) -> None:
@@ -23316,6 +24051,9 @@ class Bridge:
                     if self.handle_suggested_callback(cb):
                         continue
                     if self.handle_mesh_approval_callback(cb):
+                        continue
+                    # 전화 도우미 통화 「📵 통화 종료」 단추 (T-261125-037) — owner-end 신호 파일만 만든다.
+                    if self.handle_phone_end_callback(cb):
                         continue
                     # 화면 선택지 버튼 (T-260802-042) — 선택형 슬래시 표보다 먼저 본다.
                     # 이쪽은 사전등록 없이 화면에서 유도한 선택지라 prefix 가 겹치지 않는다.
