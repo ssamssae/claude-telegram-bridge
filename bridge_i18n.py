@@ -157,6 +157,7 @@ _message('Checked option {v0}.', '{v0}번을 체크했어요')
 _message('Unchecked option {v0}.', '{v0}번 체크를 풀었어요')
 _message('Check at least one option first.', '하나 이상 체크한 뒤 눌러주세요')
 _message('Moved to the next screen.', '다음 화면으로 넘겼어요')
+_message('Submitted the checked answers.', '골라 둔 답을 제출했어요')
 _message('Could not confirm the change on the screen.', '화면에서 바뀐 것을 확인하지 못했어요')
 _message('Submitted.', '제출했어요')
 _message('Press a button to select that answer.', '버튼을 누르면 그 답이 골라져요.')
@@ -416,6 +417,7 @@ _message('Not sent: the queue is not ready for input now.', '대기열이 즉시
 _message('The queued message is already in the turn.', '기다리는 메시지가 없어요. 이미 들어갔어요.')
 _message('Not sent: the composer is not empty for input now.', '입력창이 비어 있지 않아 즉시입력을 보내지 않았어요.')
 _message('A question is open in the terminal, but its card was not delivered. Please answer it in the terminal.', '터미널에 질문 창이 열려 있는데 질문 카드가 전달되지 않았어요. 터미널에서 직접 답해 주세요.')
+_message('A question is open in the terminal, but its card could not be made. Please answer it in the terminal.', '터미널에 질문이 열렸는데 카드를 못 만들었어요. 터미널에서 직접 답해 주세요.')
 
 def normalize_language(value: object) -> str:
     code = re.split(r'[-_.]', str(value or '').strip().lower(), maxsplit=1)[0]

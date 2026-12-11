@@ -2,6 +2,8 @@
 
 [English](README.md) · [한국어](README.ko.md) · [Web guide · 웹 설명서](https://product.kangdaejong.com/claude-telegram-bridge/) · [Web verification](docs/feature-map.md)
 
+> **업데이트 안내 (0.14.25):** Claude Code 2.1.341부터 질문 화면이 바뀌어, 브릿지 0.14.24 이하는 질문·승인 카드를 텔레그램에 보내지 못합니다. `pipx upgrade claude-telegram-bridge`(pip로 설치했으면 `pip install -U claude-telegram-bridge`)로 업데이트한 뒤 브릿지를 다시 켜세요. Linux·WSL은 `systemctl --user restart claude-telegram-bridge`, macOS는 `launchctl kickstart -k gui/$(id -u)/com.user.claude-telegram-bridge`입니다.
+
 텔레그램의 본인 전용 봇으로 컴퓨터의 Claude에 메시지를 보내고 답변을 받습니다.
 브릿지 언어는 한국어·영어 중 고를 수 있습니다. AI 답변의 언어와 모델 설정은 별개입니다.
 
