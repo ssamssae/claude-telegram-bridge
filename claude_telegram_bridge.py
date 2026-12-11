@@ -4227,6 +4227,8 @@ QUESTION_MULTI_NOTICES = {
 }
 # T-261014-008: 질문 카드 미전달 안전망 알림 — 질문 본문을 싣지 않는다(운영필터·사생활).
 QUESTION_STALL_NOTICE = "A question is open in the terminal, but its card was not delivered. Please answer it in the terminal."
+# T-261211-116: 기록상 질문이 열렸는데 화면을 못 읽어 카드를 못 만든 채 debounce 가 지나면 질문마다 1통 — 조용한 0건 방지.
+QUESTION_UNREADABLE_NOTICE = "A question is open in the terminal, but its card could not be made. Please answer it in the terminal."
 # T-261117-114: 질문 창 뒤에 묶인 사용자 채팅 안내 — 전달된 질문 카드 뒤에 카드당 한 번. 채팅은 대기열에 그대로 둔다.
 QUESTION_HOLD_NOTICE = "질문 카드에 먼저 답하면 이 메시지가 들어가요."
 QUESTION_HOLD_SOURCES = frozenset({"telegram", "telegram_forwarded"})
@@ -5143,6 +5145,124 @@ def askq_label_key(text: str) -> str:
 def askq_text_key(text: str) -> str:
     """질문 본문 대조 열쇠: 보이지 않는 글자와 공백을 모두 뺀다(tmux 는 낱말 안에서도 줄을 바꾼다)."""
     return re.sub(r"\s+", "", ASKQ_INVISIBLE_RE.sub("", text or ""))
+
+
+# T-261211-116: Claude Code 2.1.341(12/11 07:15 쯤 자동 업데이트)부터 질문 창 모양이 바뀌었다(작업 노드 격리 세션 실측).
+#   머리줄 「Ask · 머리」(질문 여러 개는 「Ask  발행 ✔   카테고리   Submit」), 직접 입력 「Type something else」,
+#   「Chat about this」 줄·그 위 가로줄 없음, 힌트 「↑/↓ to navigate · enter to select · esc to cancel」(소문자·순서 바뀜,
+#   좁은 창은 앞 조각을 빼거나 접는다). 옛 판독기는 이 화면을 하나도 못 읽어 카드가 0건이 됐다(12/11 4노드).
+#   판독기를 둘로 나누지 않고 새 화면을 옛 모양으로 옮겨 적는다 — 서명 재대조·반쯤 그린 화면 거절·원본 대조는 그대로 쓴다.
+ASKQ_V341_HINT_PARTS = frozenset({
+    "↑/↓ to navigate", "←/→ to switch", "enter to select", "enter to submit", "enter to confirm",
+    "space to toggle", "ctrl+g to edit in Vim", "esc to cancel",
+})
+ASKQ_V341_HINT_KEYS = frozenset({"enter to select", "enter to submit", "enter to confirm", "space to toggle"})
+ASKQ_V341_HEADER_RE = re.compile(r"^\s*Ask · (\S.*)$")
+ASKQ_V341_TABS_RE = re.compile(r"^\s*Ask {2,}(\S.*)$")
+ASKQ_V341_FREEFORM = "Type something else"
+ASKQ_V341_RULE_RE = re.compile(r"^─{8,}\s*$")
+# 여러 개 고르기의 번호 없는 「Submit」(질문 하나)·「Next」(질문 여러 개) 줄. 커서가 오면 앞에 ❯ 가 붙는다.
+ASKQ_V341_STEP_RE = re.compile(r"^\s*(❯\s+)?(Submit|Next)$")
+ASKQ_LEGACY_RULE = "─" * 40
+
+
+def askq_v341_hint(lines):
+    """끝 1~3줄이 2.1.341 질문 창 힌트면 (줄 수, 조각들). 아니면 None. 좁은 창은 힌트를 접거나 앞 조각을 뺀다."""
+    for count in (3, 2, 1):
+        block = lines[-count:] if len(lines) >= count else []
+        if not block or any(not line.strip() for line in block):
+            continue
+        parts = [" ".join(part.split()) for part in " ".join(block).split("·")]
+        if (parts[-1] == "esc to cancel" and len(set(parts)) == len(parts)
+                and all(part in ASKQ_V341_HINT_PARTS for part in parts)
+                and any(part in ASKQ_V341_HINT_KEYS for part in parts)):
+            return count, parts
+    return None
+
+
+def askq_legacy_screen(screen: str) -> str:
+    """2.1.341 질문 창을 옛(2.1.289~2.1.331) 모양으로 옮겨 적는다. 새 질문 창이 아니면 받은 화면 그대로 (T-261211-116).
+
+    옮겨 적는 것: 머리줄(☐/☒ 머리표·탭 줄), 직접 입력 줄 이름, 보기 끝의 가로줄+「Chat about this」 줄, 힌트 순서,
+    마지막 제출 확인 화면(「Review your answers」 … 「Ready to submit your answers?」, 힌트 없음).
+    질문 창이라는 증거(머리줄·「Type something else」 줄·직접 입력 힌트) 없이 힌트만 같은 다른 선택 창은 옮기지 않는다.
+    가로줄 위 tmux 기록(지난 대화)은 버린다 — 새 화면은 alt-screen 이 아니라 기록이 캡처에 붙는다.
+    """
+    text = strip_ansi_control(screen or "")
+    lines = [line.rstrip() for line in text.splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    found = askq_v341_hint(lines)
+    if not found:
+        return screen
+    count, parts = found
+    body = lines[:-count]
+    # 힌트 바로 위의 빈 줄과 스크롤 표시(「↑ 11 more lines」)는 화면 장식이다.
+    while body and (not body[-1].strip() or ASKQ_SCROLL_MARK_RE.fullmatch(body[-1].strip())):
+        body.pop()
+    top = 0
+    for idx in range(len(body) - 1, -1, -1):
+        if ASKQ_V341_RULE_RE.match(body[idx]):
+            top = idx
+            break
+    numbered = [idx for idx in range(top, len(body)) if CHOICE_OPTION_RE.match(body[idx])]
+    if not numbered:
+        return screen
+    head_idx = None
+    if ASKQ_V341_RULE_RE.match(body[top]):
+        for idx in range(numbered[0] - 1, top, -1):
+            if ASKQ_V341_HEADER_RE.match(body[idx]) or ASKQ_V341_TABS_RE.match(body[idx]):
+                head_idx = idx
+                break
+    out = body[top:]
+    shift = top
+    header = None
+    tabs = False
+    if head_idx is not None:
+        single = ASKQ_V341_HEADER_RE.match(body[head_idx])
+        if single:
+            header = "☐ " + single.group(1).strip()
+        else:
+            items = re.split(r" {2,}", ASKQ_V341_TABS_RE.match(body[head_idx]).group(1).strip())
+            if len(items) < 2 or items[-1] != "Submit":
+                return screen
+            marks = []
+            for item in items[:-1]:
+                done = item.endswith(" ✔")
+                name = item[:-2].strip() if done else item.strip()
+                if not name:
+                    return screen
+                marks.append(("☒ " if done else "☐ ") + name)
+            header = "←  " + "  ".join(marks) + "  ✔ Submit  →"
+            tabs = True
+        out[head_idx - shift] = header
+    last = CHOICE_OPTION_RE.match(body[numbered[-1]])
+    labels = [CHOICE_OPTION_RE.match(body[idx]).group(3).strip() for idx in numbered]
+    if tabs and labels == ["Submit answers", "Cancel"]:
+        answers = [line for line in body[head_idx + 1:numbered[0]] if line.strip()]
+        review = ([header, "", "Review your answers", ""] + answers + ["", ASKQ_REVIEW_TITLE, ""]
+                  + body[numbered[0]:numbered[-1] + 1])
+        return "\n".join(body[top:head_idx] + review) + "\n"
+    last_label = last.group(3).strip()
+    mark = ASKQ_MULTI_MARK_RE.match(last_label)
+    bare = ASKQ_MULTI_MARK_RE.sub("", last_label).strip() if mark else last_label
+    vim = "ctrl+g to edit in Vim" in parts
+    if header is None and bare != ASKQ_V341_FREEFORM and not vim:
+        return screen
+    if bare == ASKQ_V341_FREEFORM:
+        renamed = (mark.group(0) + "Type something") if mark else "Type something."
+        out[numbered[-1] - shift] = body[numbered[-1]][:last.start(3)] + renamed
+    end = numbered[-1] + 1
+    while end < len(body) and body[end].strip() and (
+            ASKQ_V341_STEP_RE.match(body[end]) or body[end].startswith(" " * last.start(3))):
+        end += 1
+    if any(line.strip() for line in body[end:]):
+        return screen
+    chat = " " * last.start(2) + f"{int(last.group(2)) + 1}. Chat about this"
+    tabs_hint = "←/→ to switch" in parts
+    hint = ("Enter to select · " + ("Tab/Arrow keys to navigate" if tabs_hint else "↑/↓ to navigate") + " · "
+            + ("ctrl+g to edit in Vim · " if vim else "") + "Esc to cancel")
+    return "\n".join(out[:end - shift] + [ASKQ_LEGACY_RULE, chat, "", hint]) + "\n"
 # T-261010-024: Claude Code 는 AskUserQuestion tool_use 를 답한 뒤에야 JSONL 에 쓴다
 # (2.1.295·2.1.296 실측: 질문이 떠 있는 동안 0건, 답/Esc 직후 tool_use+tool_result 2건).
 # 그래서 머리줄이 잘린 화면은 대조할 원본이 없어 카드가 안 나갔다(10/10 macOS 노드 12:22·12:38).
@@ -5229,7 +5349,7 @@ def askq_settled_in_transcript(path, tool_id) -> tuple[bool, dict | None]:
 
 def _askq_body_above_hint(screen: str) -> list[str] | None:
     """질문 화면의 하단 선택 힌트 위 줄들. 힌트가 끝 쪽에 없으면 None (parse_ask_question 과 같은 준비)."""
-    text = strip_ansi_control(screen or "")
+    text = strip_ansi_control(askq_legacy_screen(screen or ""))
     lines = [line.rstrip() for line in text.splitlines()]
     while lines and not lines[-1].strip():
         lines.pop()
@@ -5251,7 +5371,7 @@ def _askq_body_above_review(screen: str) -> list[str] | None:
 
     그 화면은 하단 선택 힌트 없이 끝난다(실측) — parse_ask_question 과 같은 범위(끝 다섯 줄)에서 제목을 찾는다.
     """
-    lines = [line.rstrip() for line in strip_ansi_control(screen or "").splitlines()]
+    lines = [line.rstrip() for line in strip_ansi_control(askq_legacy_screen(screen or "")).splitlines()]
     while lines and not lines[-1].strip():
         lines.pop()
     for idx in range(len(lines) - 1, max(-1, len(lines) - 6), -1):
@@ -5272,7 +5392,7 @@ def askq_screen_settled(screen: str) -> bool:
     """창을 되돌린 뒤 질문 화면이 다 그려졌는가 — 하단 선택 힌트가 보이거나 제출 확인 화면이다 (T-261025-028)."""
     if _askq_body_above_hint(screen) is not None:
         return True
-    return any(line.strip() == ASKQ_REVIEW_TITLE for line in strip_ansi_control(screen or "").splitlines())
+    return any(line.strip() == ASKQ_REVIEW_TITLE for line in strip_ansi_control(askq_legacy_screen(screen or "")).splitlines())
 
 
 def askq_multi_screen_clipped(screen: str) -> bool:
@@ -5316,7 +5436,7 @@ def askq_tabs_screen_clipped(screen: str) -> bool:
     보기에 preview 가 있는 질문 여러 개 화면은 힌트가 달라(↑/↓ · n to add notes · Tab to switch questions) 같이 본다
     (T-261109-025).
     """
-    lines = [line.rstrip() for line in strip_ansi_control(screen or "").splitlines()]
+    lines = [line.rstrip() for line in strip_ansi_control(askq_legacy_screen(screen or "")).splitlines()]
     while lines and not lines[-1].strip():
         lines.pop()
     for count in (1, 2, 3):
@@ -5676,7 +5796,8 @@ def parse_tabs_preview_ask_question(body, header: str, question_tool, session_id
 
 def parse_ask_question(screen: str, *, question_tool=None, session_id=None):
     """AskUserQuestion 화면을 구조로 읽는다. 못 읽으면 조용히 None (오탐 버튼 < 폴백)."""
-    text = strip_ansi_control(screen or "")
+    # T-261211-116: 2.1.341 새 화면은 옛 모양으로 옮겨 적은 뒤 같은 길로 읽는다.
+    text = strip_ansi_control(askq_legacy_screen(screen or ""))
     lines = [line.rstrip() for line in text.splitlines()]
     while lines and not lines[-1].strip():
         lines.pop()
@@ -5751,9 +5872,17 @@ def parse_ask_question(screen: str, *, question_tool=None, session_id=None):
     selected = 0
     multi = False
     checked: list[int] = []
+    step_focused = ""
     for idx in range(start + 1, hint_idx):
         raw = lines[idx]
         matched = CHOICE_OPTION_RE.match(raw)
+        if not matched and options:
+            # T-261211-116: 여러 개 고르기의 번호 없는 「Submit」·「Next」 줄. 2.1.341 은 → 키로 커서를 여기로 옮긴다.
+            step = ASKQ_V341_STEP_RE.match(raw)
+            if step:
+                if step.group(1):
+                    step_focused = step.group(2)
+                continue
         if matched:
             label = matched.group(3).strip()
             mark = ASKQ_MULTI_MARK_RE.match(label)
@@ -5780,7 +5909,7 @@ def parse_ask_question(screen: str, *, question_tool=None, session_id=None):
         question = ASKQ_REVIEW_TITLE
     if not question or len(options) < 2 or len(options) > CHOICE_MAX_OPTIONS:
         return None
-    if [row[0] for row in options] != list(range(1, len(options) + 1)) or not selected:
+    if [row[0] for row in options] != list(range(1, len(options) + 1)) or not (selected or (multi and step_focused)):
         return None
     freeform = None
     buttons: list[tuple[int, str]] = []
@@ -5801,7 +5930,7 @@ def parse_ask_question(screen: str, *, question_tool=None, session_id=None):
         #   v2.1.310 실측). 같은 질문이 새 카드·새 서명이 되지 않게 머리표를 ☐ 로 맞춘다.
         header = header.replace("☒", "☐")
     payload = header + "|" + question + "|" + "|".join(label for _, label, _ in options)
-    return {
+    parsed = {
         "kind": "question",
         "header": header,
         "title": question,
@@ -5815,6 +5944,9 @@ def parse_ask_question(screen: str, *, question_tool=None, session_id=None):
         "selected": selected,
         "signature": hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12],
     }
+    if multi and step_focused:
+        parsed["step_focused"] = step_focused
+    return parsed
 
 
 def parse_native_ask_question(screen: str, *, question_tool, session_id):
@@ -5826,8 +5958,9 @@ def parse_native_ask_question(screen: str, *, question_tool, session_id):
     어긋나면 None. preview 상자 화면이면 원본에도 preview 가 있어야 한다. 커서 번호를 못 읽으면 selected=0 —
     preview 화면의 탭은 숫자 뒤 커서가 그 번호로 읽힐 때만 Enter 를 보낸다(select_preview_question_if_matches).
     """
+    screen = askq_legacy_screen(screen or "")
     if (
-        not screen_has_question_wait(screen or "")
+        not screen_has_question_wait(screen)
         or not isinstance(question_tool, dict) or not session_id
         or question_tool.get("session_id") != session_id or question_tool.get("completed")
         or not isinstance(question_tool.get("tool_id"), str) or not question_tool["tool_id"]
@@ -7383,8 +7516,9 @@ def screen_has_question_wait(screen: str) -> bool:
     「Chat about this」 줄이다. 좁은 창에서는 힌트가 접히므로 마지막 세 줄을 이어 본다.
     클래식 화면의 키 큰 창은 /clear 뒤 질문 아래가 빈 줄로 차므로, 아래쪽 빈 줄을 먼저
     걷어 낸 뒤 하단 영역을 자른다(리뷰 #3 — parse_ask_question 과 같은 순서).
+    T-261211-116: 2.1.341 새 질문 창은 「Chat about this」 줄이 없다 — 옛 모양으로 옮겨 적은 뒤 본다.
     """
-    rows = strip_ansi_control(screen or "").splitlines()
+    rows = strip_ansi_control(askq_legacy_screen(screen or "")).splitlines()
     while rows and not rows[-1].strip():
         rows.pop()
     lines = [line for line in screen_status_region("\n".join(rows)).splitlines() if line.strip()]
@@ -9927,20 +10061,39 @@ class TmuxClaudeTransport:
 
         실측 계약(v2.1.310): 여러 개 고르기 화면의 → = 다음 칸. 질문이 하나면 「Review your answers」
         화면이 뜨고, 그 화면은 종전 질문 카드 경로로 새 카드가 된다(제출·취소는 그 카드에서).
+        T-261211-116 실측 계약(v2.1.341, 작업 노드 격리 세션): 질문이 하나면 제출 확인 화면이 없다. → 는 커서를
+        번호 없는 「Submit」 줄로 옮기고, 거기서 Enter 가 바로 제출한다. 같은 질문·같은 체크로 커서가 Submit 에
+        온 것을 다시 읽어 확인한 뒤에만 Enter 1개를 보낸다(「다 골랐어요」를 누른 사람의 뜻 = 이 체크로 제출).
         """
         with self.composer_lock(), self.question_screen_reader(80) as read:
             before = parser(read())
             buttons = askq_multi_buttons(before, card, signature)
-            if not buttons or before["selected"] not in buttons:
+            on_submit = bool(buttons) and before.get("step_focused") == "Submit"
+            if not buttons or (before["selected"] not in buttons and not on_submit):
                 return "changed"
             if not before["checked"]:
                 return "empty"
-            self.tmux("send-keys", "-t", self.resolve_pane_target(), "Right")
-            for _ in range(10):
+            checked = set(before["checked"])
+            if not on_submit:
+                self.tmux("send-keys", "-t", self.resolve_pane_target(), "Right")
+                for _ in range(10):
+                    time.sleep(0.1)
+                    after = parser(read())
+                    if after and not askq_multi_buttons(after, card, signature):
+                        return "sent"
+                    if (after and after.get("step_focused") == "Submit" and set(after["checked"]) == checked):
+                        on_submit = True
+                        break
+                else:
+                    return "unconfirmed"
+            self.tmux("send-keys", "-t", self.resolve_pane_target(), "Enter")
+            gone = 0
+            for _ in range(15):
                 time.sleep(0.1)
-                after = parser(read())
-                if after and not askq_multi_buttons(after, card, signature):
-                    return "sent"
+                # 반쯤 그린 화면 한 번을 제출로 읽지 않는다 — 같은 질문이 두 번 연달아 안 보여야 제출이다.
+                gone = 0 if askq_multi_buttons(parser(read()), card, signature) else gone + 1
+                if gone >= 2:
+                    return "submitted"
             return "unconfirmed"
 
     def send_approval_choice_if_matches(self, signature: str, number: int, expires_at: float | None) -> str:
@@ -16078,8 +16231,10 @@ class Bridge:
             # T-261014-008: 질문 화면은 질문 카드가 맡지만, 카드가 전달되지 않았으면(운영필터·
             # Telegram 실패) 사용자은 질문이 열린 줄 모른다. 같은 debounce 뒤 본문 없는 알림 1회.
             self.check_question_stall_notify(question, debounce)
+            self.question_unreadable_tool = ""
         else:
             self.question_stall_episode = ""
+            self.check_question_unreadable_notify(debounce)
         if question or not (
             screen_has_approval_wait(screen) or screen_has_hook_block(screen)
             or screen_has_question_wait(screen)
@@ -16125,6 +16280,35 @@ class Bridge:
             self.telegram.send(message)
         except Exception as exc:  # noqa: BLE001
             log("BUSY", f"approval stall notice failed: {exc}")
+
+    def check_question_unreadable_notify(self, debounce: float) -> None:
+        """T-261211-116: 기록상 질문이 열렸는데 화면을 못 읽는 상태가 debounce 넘게 이어지면 알림 1통(질문마다 한 번).
+
+        12/11 2.1.341 업데이트 뒤 판독기가 새 질문 창을 못 읽어 카드도 안내도 없이 0건이 됐다. 못 읽은 화면에
+        버튼을 만들지는 않는다(잘못된 카드 < 안 보냄) — 질문이 열렸다는 사실만 본문 없이 알린다.
+        """
+        tool = getattr(self, "question_tool", None)
+        binding = getattr(self, "session_binding", None)
+        tool_id = tool.get("tool_id") if isinstance(tool, dict) else None
+        if (not isinstance(tool_id, str) or not tool_id or tool.get("completed")
+                or not binding or tool.get("session_id") != binding.session_id):
+            self.question_unreadable_tool = ""
+            return
+        if getattr(self, "question_unreadable_notified", "") == tool_id:
+            return
+        now = time.time()
+        if getattr(self, "question_unreadable_tool", "") != tool_id:
+            self.question_unreadable_tool = tool_id
+            self.question_unreadable_since = now
+            return
+        if now - getattr(self, "question_unreadable_since", now) < debounce:
+            return
+        self.question_unreadable_notified = tool_id
+        try:
+            self.telegram.send(self.tr(QUESTION_UNREADABLE_NOTICE))
+            log("CHOICE", "question unreadable notice sent (open question, screen not read)")
+        except Exception as exc:  # noqa: BLE001
+            log("BUSY", f"question unreadable notice failed: {type(exc).__name__}")
 
     def check_question_stall_notify(self, question: dict[str, Any], debounce: float) -> None:
         """T-261014-008: 열린 질문에 전달된 카드가 없으면 debounce 뒤 본문 없는 알림 1회."""
@@ -17226,6 +17410,8 @@ class Bridge:
         log("CHOICE", f"multi done result={status} sig={signature}")
         if status == "sent":
             return self.tr('다음 화면으로 넘겼어요')
+        if status == "submitted":
+            return self.tr('골라 둔 답을 제출했어요')
         return self.tr(QUESTION_MULTI_NOTICES.get(status, '화면에서 바뀐 것을 확인하지 못했어요'))
 
     def edit_question_multi_card(self, card, parsed) -> None:
