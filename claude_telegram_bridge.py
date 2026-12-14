@@ -8428,6 +8428,21 @@ def classify_claude_ops_outbound(text: str) -> str | None:
     return None
 
 
+def mesh_approval_close_line(result: dict[str, Any], pressed_action: str, now: datetime) -> tuple[str, str]:
+    """승인 카드를 닫을 판정과 HH:MM (T-261215-058). decided = 이번 누름, already = 기록된 판정, 그 밖 = 닫지 않음."""
+    status = result.get("status")
+    if status == "decided":
+        return pressed_action, now.strftime("%H:%M")
+    record = result.get("record")
+    if status != "already" or not isinstance(record, dict) or record.get("action") not in ("grant", "hold"):
+        return "", ""
+    try:
+        hhmm = datetime.fromisoformat(str(record.get("decided_at"))).astimezone(KST).strftime("%H:%M")
+    except (TypeError, ValueError):
+        hhmm = now.strftime("%H:%M")
+    return str(record["action"]), hhmm
+
+
 def claude_node_room_outbound_should_drop(method: str, chat_id: object, text: str) -> bool:
     if method not in MESH_CUTOVER_METHODS:
         return False
@@ -13934,8 +13949,13 @@ class Bridge:
         request_id = parts[2] if len(parts) == 4 else ""
         # 멱등: 판정 시 pending 이 consumed 로 이동하므로 decided 확인이 pending 조회보다 앞서야
         # 재누름이 '만료'로 오답하지 않는다 (directive D).
-        if mesh_approval.load_decided(request_id) is not None:
+        decided_before = mesh_approval.load_decided(request_id)
+        if decided_before is not None:
             answer(mesh_approval.TOAST_ALREADY)
+            # T-261215-058: 다른 곳(슬랙 단추·다른 방의 같은 카드)에서 먼저 판정된 카드는 단추가 남지 않게
+            #   기록된 판정으로 닫는다. 주입은 없다(판정 성립 1회 계약 그대로).
+            self.close_mesh_approval_card(chat_id, message, *mesh_approval_close_line(
+                {"status": "already", "record": decided_before}, "", datetime.now(KST)))
             return True
         pending = mesh_approval.load_pending(request_id) if request_id else None
         decision = approval_grant_decision("callback", data, pending)
@@ -13993,34 +14013,41 @@ class Bridge:
                 str((pending or {}).get("task_id") or parts[1]),
                 request_id,
             )
-            # 카드 마감 표시는 best-effort — 진실은 decided 레코드다 (ack_veto 관례 동형).
-            # 경로는 카드 발신과 동일한 직접 Bot API 여야 한다 (T-260725-078: 버스 경유 시
-            # renderer 가 copy_content × mesh_group 으로 억제해 버튼이 그대로 남았다).
-            try:
-                closed = self.telegram.call(
-                    "editMessageText",
-                    bypass_mesh_cutover=True,
-                    chat_id=chat_id,
-                    message_id=message.get("message_id"),
-                    text=mesh_approval.closed_card(
-                        str(message.get("text") or ""),
-                        str(decision["action"]),
-                        datetime.now(KST).strftime("%H:%M"),
-                    ),
-                    reply_markup=json.dumps({"inline_keyboard": []}, ensure_ascii=False),
-                )
-            except Exception as exc:  # noqa: BLE001 - 표시 실패가 성립을 되돌리지 않는다.
-                log("APPROVAL", f"card close edit failed: {type(exc).__name__}")
-            else:
-                # call() 은 Telegram API 오류에 예외 대신 None 을 돌려준다 — 반환값을 봐야
-                # 실패가 로그에 남는다 (제어 노드 'card close edit failed' 조회가 빈 출력이던 이유).
-                if not (isinstance(closed, dict) and closed.get("ok")):
-                    log(
-                        "APPROVAL",
-                        "card close edit failed: no ok receipt "
-                        f"chat={chat_id} mid={message.get('message_id')}",
-                    )
+        # decide() 안에서 경합으로 already 가 나도 기록된 판정으로 닫는다(T-261215-058).
+        self.close_mesh_approval_card(
+            chat_id, message, *mesh_approval_close_line(result, str(decision["action"]), datetime.now(KST)))
         return True
+
+    def close_mesh_approval_card(self, chat_id: str, message: dict[str, Any], action: str, hhmm: str) -> None:
+        """승인 카드를 판정 줄을 붙여 빈 단추로 닫는다. action 이 비면 아무것도 하지 않는다."""
+        if not action:
+            return
+        # 카드 마감 표시는 best-effort — 진실은 decided 레코드다 (ack_veto 관례 동형).
+        # 경로는 카드 발신과 동일한 직접 Bot API 여야 한다 (T-260725-078: 버스 경유 시
+        # renderer 가 copy_content × mesh_group 으로 억제해 버튼이 그대로 남았다).
+        # T-261215-058: 마감 글 끝 줄 「✅ 승인됨」이 노드 방 운영필터(checkmark)에 버려져 단추가 남았다
+        #   (12/15 06:56 macOS 노드 — 누름은 성립, 카드만 안 닫힘). 내 방의 있는 카드를 빈 단추로 닫는 것은
+        #   카드 완료(card_completion) 면제와 같은 UI 상태다 — 같은 표식을 넘긴다(새 면제 문 없음).
+        try:
+            closed = self.telegram.call(
+                "editMessageText",
+                bypass_mesh_cutover=True, _question_completion=True,  # T-261215-058
+                chat_id=chat_id,
+                message_id=message.get("message_id"),
+                text=mesh_approval.closed_card(str(message.get("text") or ""), action, hhmm),
+                reply_markup=json.dumps({"inline_keyboard": []}, ensure_ascii=False),
+            )
+        except Exception as exc:  # noqa: BLE001 - 표시 실패가 성립을 되돌리지 않는다.
+            log("APPROVAL", f"card close edit failed: {type(exc).__name__}")
+            return
+        # call() 은 Telegram API 오류에 예외 대신 None 을 돌려준다 — 반환값을 봐야
+        # 실패가 로그에 남는다 (제어 노드 'card close edit failed' 조회가 빈 출력이던 이유).
+        if not (isinstance(closed, dict) and closed.get("ok")):
+            log(
+                "APPROVAL",
+                "card close edit failed: no ok receipt "
+                f"chat={chat_id} mid={message.get('message_id')}",
+            )
 
     def handle_phone_end_callback(self, callback: dict[str, Any]) -> bool:
         """전화 도우미 통화 「📵 통화 종료」 단추 (T-261125-037). 처리 본체는 phone_end_signal().
