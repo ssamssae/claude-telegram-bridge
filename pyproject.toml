@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "claude-telegram-bridge"
-version = "0.14.25"
+version = "0.14.26"
 description = "Control an existing interactive Claude Code session from Telegram."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -44,6 +44,7 @@ py-modules = [
   "claude_go_card",
   "claude_model_notice",
   "terminal_turn_mirror",
+  "session_turn_state",
   "bridge_setup",
   "bridge_watchdog",
   "claude_telegram_bridge",
