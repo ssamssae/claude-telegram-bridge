@@ -13,7 +13,7 @@ live tmux pane and tails the SessionStart-bound transcript sidecar.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 try:
     import fcntl
 except ModuleNotFoundError:  # Native Windows has no POSIX flock implementation.
@@ -51,6 +51,19 @@ import bridge_flow_progress as _flow_progress  # noqa: E402
 import claude_go_card  # noqa: E402
 import claude_model_notice  # noqa: E402
 from bridge_i18n import Language, translate  # noqa: E402
+
+try:
+    import session_turn_state  # noqa: E402 - 열린 턴·막 넣은 표시 공용 판정 (T-261213-060)
+except ModuleNotFoundError:  # Standalone/OSS bridge builds omit internal automation modules.
+    session_turn_state = None  # type: ignore[assignment]
+
+try:
+    import meeting_room_inbox  # noqa: E402 - 회의방 받은 글 파일·머리 정규식 공용 (T-261213-060)
+    from meeting_room_inbox import MEETING_PROMPT_HEADER_RE, meeting_room_chat_id  # noqa: E402
+except ModuleNotFoundError:  # Standalone/OSS bridge builds omit internal automation modules.
+    meeting_room_inbox = None  # type: ignore[assignment]
+    MEETING_PROMPT_HEADER_RE = re.compile(r"(?!x)x")  # 맞는 글 없음
+    meeting_room_chat_id = lambda: ""  # noqa: E731
 
 try:
     import mesh_approval  # noqa: E402 - 승인 대기함 레지스트리 (renderer spec §7)
@@ -483,6 +496,14 @@ AMBIENT_FINAL_HEADER = "✅ 노드 결과"
 # 프롬프트 카드. "✅ 노드 결과"만 떠서 무슨 지시로 나온 결과인지 맥락이 끊기던 문제 보완.
 AMBIENT_DIRECTIVE_HEADER = "📥 받은 지시"
 TERMINAL_INPUT_HEADER = "⌨️ 터미널 입력"
+# T-261213-060: 슬랙 브릿지가 같은 본 창에 넣은 프롬프트(첫 줄 = slack_bridge/text.py prompt_header)
+# 는 터미널 입력이 아니라 슬랙 입력으로 보인다. 1:1 은 SLACK_INPUT_HEADER, 채널은 「💬 슬랙 #<채널> 입력」.
+SLACK_INPUT_HEADER = "💬 슬랙 입력"
+SLACK_PROMPT_HEADER_RE = re.compile(r"^\[슬랙 · (?P<where>[^·\]]+) · [0-9.]+\]$")
+# T-261213-060 2단계: 회의방 프롬프트(첫 줄 = MEETING_PROMPT_HEADER_RE) 카드 머리표.
+MEETING_INPUT_HEADER = "🏛 회의실 입력"
+# T-261213-060: 막 넣은 표시(session_turn_state)의 who. 같은 본 창에 넣는 다른 입구(슬랙)와 구분한다.
+CLB_INJECTOR_DEFAULT = "telegram"
 SENT_DIRECTIVE_HEADER = "📤 보낸 지시"
 AMBIENT_DIRECTIVE_LIMIT = 400
 FLOW_MIRROR_LIMIT = 1500
@@ -535,7 +556,10 @@ SUGGESTED_HOLD_ALL_FLAG = os.path.expanduser("~/.claude/state/claude-suggested-l
 #
 # 주기 45초 = 텔레그램 편집 레이트리밋 대비 카드당 ~1.3회/분(충분히 보수적) + 화면상
 # 최대 체감 정지 45초. 편집 폭주가 429 를 부르면 카드 자체가 죽으므로 상한·백오프 필수.
-FLOW_HEARTBEAT_SECONDS = 45.0
+# T-261206-176: 45→60초. 하루 고치기 호출이 봇 한도를 넘겨 긴 429 를 맞았다(12/06). 끄기 스위치
+#   (CLB_EDIT_COALESCE=0)면 옛 45초로 돌아간다 — flow_heartbeat_seconds() 가 고른다.
+FLOW_HEARTBEAT_SECONDS = 60.0
+FLOW_HEARTBEAT_SECONDS_LEGACY = 45.0
 # ⚠️ 상한이 이 기능의 안전핀이다. 하트비트가 무한이면 **죽은 턴이 영원히 살아있어 보이는**
 # 정반대 사고가 된다 — 원 증상보다 이쪽이 더 위험하다. 상한을 넘기면 갱신을 멈추고
 # 카드를 얼린다(= 종전 동작). 얼어붙은 카드는 정직한 신호이고, 죽음의 '판정'은 별도 축
@@ -552,9 +576,28 @@ PROGRESS_BOARD_HEADER = "📊 진행 상황"
 PROGRESS_BOARD_ENV = "CLB_PROGRESS_BOARD"
 PROGRESS_BOARD_FLAG = os.path.expanduser(os.environ.get("CLB_PROGRESS_BOARD_FLAG", "~/.config/claude-telegram-bridge/progress-board.on"))
 PROGRESS_BOARD_LIMIT = 1500
-# 최소 편집 간격 — flow heartbeat(45초)보다 짧다: 진행판은 "지금 몇 %" 가 본체라
+# 최소 편집 간격 — flow heartbeat 보다 짧다: 진행판은 "지금 몇 %" 가 본체라
 # 더 자주 갱신돼야 쓸모가 있다. 그래도 텔레그램 편집 레이트리밋 대비 하한은 둔다.
-PROGRESS_BOARD_MIN_INTERVAL = 8.0
+# T-261206-176: 8→30초(끄기 스위치면 옛 8초 — progress_board_min_interval() 가 고른다).
+PROGRESS_BOARD_MIN_INTERVAL = 30.0
+PROGRESS_BOARD_MIN_INTERVAL_LEGACY = 8.0
+# T-261206-176: 진행 메시지 고치기 감속. 12/06 하루 editMessageText 9,844회 중 4,999회가
+#   「message is not modified」였다 — 같은 본문도 일단 텔레그램을 부르고 400 을 받은 뒤에야 건너뛰었다.
+#   ① 같은 본문·버튼이면 부르지 않는다(메시지별 마지막 성공 서명, 프로세스 안).
+#   ② 진행 카드(흐름 카드·자율 카드·진행판·하트비트)는 메시지마다 마지막 성공 뒤 간격 안의 고치기를
+#      최신 하나로 들고 있다가 간격이 차면 1회 낸다 — 버리지 않으므로 마지막 화면 = 마지막 요청.
+#   ③ 마감 고치기(진행 표시가 없는 고치기 전부)는 간격 없이 바로 낸다. 쿨다운 문은 그대로 지킨다.
+#   ④ 턴이 길면 간격을 늘리고, 카드 1장당 진행 고치기 상한을 넘으면 얼린다(하트비트 상한과 같은 원칙).
+#   CLB_EDIT_COALESCE=0 이면 ①~④와 새 간격을 모두 끄고 예전 동작으로 돌아간다.
+EDIT_COALESCE_ENV = "CLB_EDIT_COALESCE"
+EDIT_COALESCE_SECONDS = 15.0
+EDIT_LONG_TURN_SECONDS = 300.0
+EDIT_LONG_TURN_INTERVAL_SECONDS = 30.0
+EDIT_VERY_LONG_TURN_SECONDS = 1200.0
+EDIT_VERY_LONG_TURN_INTERVAL_SECONDS = 60.0
+EDIT_CARD_MAX_PROGRESS_EDITS = 120
+# 메시지별 상태를 이만큼만 기억한다(오래된 것부터 잊는다 — 대기 본문이 있는 것은 남긴다).
+EDIT_TRACK_MAX_MESSAGES = 512
 # 완료 항목을 이만큼 더 보여준 뒤 카드에서 뺀다 — 끝나자마자 사라지면 "언제 끝났는지"
 # 를 놓친다. 전부 빠지면(활성 0) 카드 상태를 리셋해 다음 배치가 새 카드로 시작한다.
 PROGRESS_BOARD_DONE_LINGER_SECONDS = 60.0
@@ -590,6 +633,79 @@ DEFAULT_ENVELOPE_SIDECAR_TTL_SECONDS = 120.0
 # 그대로) — fail-open 이 맞다: 신호등 부재를 쿨다운으로 오판하면 장식 발신이 영구 억제된다.
 FLOOD_COOLDOWN_DIR = os.environ.get("TELEGRAM_SEND_STATE_DIR") or "~/.local/state/claude-telegram-bridge"
 FLOOD_COOLDOWN_GLOB = "telegram-flood-cooldown-*.json"
+
+
+def edit_coalesce_enabled() -> bool:
+    """T-261206-176 끄기 스위치. 기본 켬, CLB_EDIT_COALESCE=0 이면 예전 동작."""
+    return os.environ.get(EDIT_COALESCE_ENV, "1").strip().lower() not in {"0", "off", "false", "no"}
+
+
+def _edit_env_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, "") or default)
+    except ValueError:
+        return float(default)
+    return value if 0 <= value < 10_000_000 else float(default)
+
+
+def flow_heartbeat_seconds() -> float:
+    if not edit_coalesce_enabled():
+        return FLOW_HEARTBEAT_SECONDS_LEGACY
+    return _edit_env_seconds("CLB_FLOW_HEARTBEAT_SECONDS", FLOW_HEARTBEAT_SECONDS)
+
+
+def progress_board_min_interval() -> float:
+    if not edit_coalesce_enabled():
+        return PROGRESS_BOARD_MIN_INTERVAL_LEGACY
+    return _edit_env_seconds("CLB_PROGRESS_BOARD_MIN_INTERVAL", PROGRESS_BOARD_MIN_INTERVAL)
+
+
+def edit_progress_interval(turn_age: float | None) -> float:
+    """진행 고치기의 메시지별 최소 간격. 턴이 길어질수록 늘린다(모르면 기본 간격)."""
+    interval = _edit_env_seconds("CLB_EDIT_COALESCE_SECONDS", EDIT_COALESCE_SECONDS)
+    if turn_age is None:
+        return interval
+    if turn_age >= _edit_env_seconds("CLB_EDIT_VERY_LONG_TURN_SECONDS", EDIT_VERY_LONG_TURN_SECONDS):
+        return max(interval, _edit_env_seconds("CLB_EDIT_VERY_LONG_TURN_INTERVAL_SECONDS",
+                                               EDIT_VERY_LONG_TURN_INTERVAL_SECONDS))
+    if turn_age >= _edit_env_seconds("CLB_EDIT_LONG_TURN_SECONDS", EDIT_LONG_TURN_SECONDS):
+        return max(interval, _edit_env_seconds("CLB_EDIT_LONG_TURN_INTERVAL_SECONDS", EDIT_LONG_TURN_INTERVAL_SECONDS))
+    return interval
+
+
+def edit_card_max_progress_edits() -> int:
+    return int(_edit_env_seconds("CLB_EDIT_CARD_MAX", EDIT_CARD_MAX_PROGRESS_EDITS))
+
+
+def edit_signature(params: dict[str, Any]) -> str:
+    """화면에 보이는 것(본문·버튼·서식) 서명. 대상(chat_id·message_id)은 빼고 나머지를 다 넣는다 —
+    reply_markup 이 없는 고치기는 버튼을 지우므로 「없음」도 다른 서명이다."""
+    shown = {key: value for key, value in params.items() if key not in {"chat_id", "message_id"}}
+    return hashlib.sha256(json.dumps(shown, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+
+def edit_payload_delivered(payload: Any) -> bool:
+    """고치기 응답이 「요청한 본문이 지금 화면에 있다」를 뜻하는가(성공·not modified)."""
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return False
+    if payload.get("delivery") in {CLAUDE_OPS_OUTBOUND_DROP, FLOOD_GATE_DROPPED, FLOOD_GATE_HELD}:
+        return False
+    result = payload.get("result")
+    return not (isinstance(result, dict) and result.get("not_delivered"))
+
+
+def telegram_progress_edit(telegram: Any, started_at: float | None):
+    """진행 카드 고치기 표시. 실제 클라이언트만 받는다 — 시험 가짜·Mock 은 그대로 둔다."""
+    if isinstance(telegram, TelegramClient):
+        return telegram.progress_edit_scope(started_at)
+    return nullcontext()
+
+
+def telegram_edit_requested_at(telegram: Any, message_id: int) -> float:
+    """이 클라이언트가 그 메시지에 마지막으로 고치기를 요청한 시각(모르면 0)."""
+    if isinstance(telegram, TelegramClient):
+        return telegram.edit_requested_at(message_id)
+    return 0.0
 
 
 def flood_cooldown_active(now: float | None = None) -> bool:
@@ -1890,6 +2006,18 @@ def composer_lock_path() -> Path:
     return Path(os.environ.get("CLB_COMPOSER_LOCK", "~/.local/state/claude-telegram-bridge/composer.lock")).expanduser()
 
 
+def clb_injector() -> str:
+    # T-261213-060: 막 넣은 표시의 who. 환경값 CLB_INJECTOR, 기본 telegram.
+    return os.environ.get("CLB_INJECTOR") or CLB_INJECTOR_DEFAULT
+
+
+def inject_marker_path() -> Path:
+    # T-261213-060: 막 넣은 표시 파일. composer_lock_path() 처럼 부를 때 환경값을 읽어 시험이 노드
+    # 실물 파일을 건드리지 않게 한다. session_turn_state 가 있을 때만 부른다.
+    raw = os.environ.get("CLB_INJECT_MARKER")
+    return Path(raw).expanduser() if raw else session_turn_state.INJECT_MARKER_PATH
+
+
 def composer_residual_text(screen: str) -> str:
     """busy-inject 안전 가드: Claude composer 프롬프트 라인(``> …``)에 남아 있는 잔여 입력 추출.
 
@@ -3179,6 +3307,67 @@ def usage_limit_reset_hint() -> str:
         if best_reset:
             return best_reset
     return ""
+
+
+# T-261207-027: 최종 답 끝 사용 한도 한 줄. 상태줄이 쓰는 캐시만 읽는다.
+#   80% 이상인 한도만 싣고, 캐시가 없거나 깨졌거나 10분 넘게 낡았으면 아무것도 안 붙인다.
+FINAL_RATE_LIMIT_LINE_THRESHOLD = 80.0
+FINAL_RATE_LIMIT_LINE_MAX_AGE_SEC = 600.0
+FINAL_RATE_LIMIT_LINE_BUCKETS = (("five_hour", "5시간"), ("seven_day", "7일"))
+
+
+def final_answer_rate_limit_line() -> str:
+    path = context_rate_limit_cache_paths()[0]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    try:
+        stamp = float(data.get("cached_at"))
+    except (TypeError, ValueError):
+        try:
+            stamp = path.stat().st_mtime
+        except OSError:
+            return ""
+    if time.time() - stamp > FINAL_RATE_LIMIT_LINE_MAX_AGE_SEC:
+        return ""
+    rate_limits = data.get("rate_limits")
+    if not isinstance(rate_limits, dict):
+        return ""
+    parts: list[str] = []
+    for key, label in FINAL_RATE_LIMIT_LINE_BUCKETS:
+        bucket = rate_limits.get(key)
+        if not isinstance(bucket, dict):
+            continue
+        try:
+            pct = float(bucket.get("used_percentage"))
+        except (TypeError, ValueError):
+            continue
+        if pct >= FINAL_RATE_LIMIT_LINE_THRESHOLD:
+            part = f"{label} 한도 " + f"{pct:.1f}".rstrip("0").rstrip(".") + "%"
+            reset = context_limit_reset_text(bucket.get("resets_at"))
+            if reset:
+                part += f" · {reset} 리셋"
+            parts.append(part)
+    return "⚠️ " + " / ".join(parts) if parts else ""
+
+
+def final_answer_with_rate_limit_line(text: str, budget: int) -> str:
+    """최종 답 끝에 한도 줄을 붙인다. 붙여서 budget(UTF-16 단위)을 넘으면 원문 그대로 둔다."""
+    if not (text or "").strip():
+        return text
+    try:
+        line = final_answer_rate_limit_line()
+    except Exception:  # noqa: BLE001
+        return text
+    if not line:
+        return text
+    candidate = f"{text.rstrip()}\n\n{line}"
+    if len(candidate.encode("utf-16-le")) // 2 > budget:
+        return text
+    return candidate
 
 
 def context_rate_limit_footer_from_cache() -> list[str]:
@@ -7284,6 +7473,29 @@ def _format_directive_card(
     # not-nonce 와 동형 방어).
     if _BRIDGE_NONCE_RE.search(raw):
         return ""
+    # T-261213-060: 슬랙 브릿지가 본 창에 넣은 프롬프트(첫 줄 `[슬랙 · <채널> · <ts>]`)는
+    # 「⌨️ 터미널 입력」 대신 슬랙 입력 머리표를 단다. 본문은 터미널 입력과 같은 비밀값 가리기를 거친다.
+    slack_lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    slack_match = SLACK_PROMPT_HEADER_RE.match(slack_lines[0]) if slack_lines else None
+    if slack_match:
+        where = slack_match.group("where").strip()
+        slack_header = SLACK_INPUT_HEADER if where == "1:1" else f"💬 슬랙 #{where} 입력"
+        try:
+            import terminal_turn_mirror as _turn_mirror
+        except ImportError:
+            _turn_mirror = None
+        joined = "\n".join(slack_lines[1:]).strip()
+        gist = (_turn_mirror.mask_secrets(joined) if _turn_mirror is not None else joined).strip()
+        return f"{slack_header}\n{gist}" if gist else ""
+    # T-261213-060 2단계: 회의방 프롬프트(첫 줄 `[회의실 · 텔레그램|슬랙 · <id>]`)는 「🏛 회의실 입력」.
+    if slack_lines and MEETING_PROMPT_HEADER_RE.match(slack_lines[0]):
+        try:
+            import terminal_turn_mirror as _room_mirror
+        except ImportError:
+            _room_mirror = None
+        room_joined = "\n".join(slack_lines[1:]).strip()
+        room_gist = (_room_mirror.mask_secrets(room_joined) if _room_mirror is not None else room_joined).strip()
+        return f"{MEETING_INPUT_HEADER}\n{room_gist}" if room_gist else ""
     # T-260703-16 ②: 로컬 슬래시-명령 출력(/model·/clear 등)은 노드발 지시가 아님 → 카드 X.
     if _LOCAL_COMMAND_RE.search(raw):
         return ""
@@ -7951,6 +8163,133 @@ def flood_gate_enabled() -> bool:
     return (os.environ.get("CLB_FLOOD_GATE") or "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
+# T-261207-004 — 직송 호출을 줄별 분당 예산(telegram_send_throttle.lane_*)에 연결한다 (리뷰 조치 A).
+# 12/06 macOS 노드: 70분 동안 editMessageText 692·sendMessage 118 + 「입력 중」 분당 약 15번이 사전 예산
+# 없이 나갔다. 줄: P0 최종 답 · P1 승인/질문 카드 · P2 회신 · P3 알림·안내 · P4 고치기·지우기·핀 ·
+# P5 입력 중. 호출부 표식(call() 의 기존 판정값)이 없으면 메서드로만 정한다.
+# 스위치 CLB_LANE_BUDGET: count(기본) = 세기와 로그만, 한 통도 막지 않는다 · enforce = 예산이
+#   모자라면 P4·P5 는 버리고 P0~P3 sendMessage 는 #3052 보관함에 넣는다 · 0 = 예전 동작(아무것도 안 함).
+LANE_BUDGET_OFF_VALUES = frozenset({"0", "false", "no", "off"})
+LANE_BUDGET_P4_PREFIXES = ("editMessage", "delete", "pin", "unpin")
+LANE_BUDGET_HELD_LANE_MEMORY = 400
+LANE_BUDGET_FAIL_LOGGED: set[str] = set()
+
+
+def lane_budget_mode() -> str:
+    """"off" | "count" | "enforce". 모르는 값·빈 값은 count(막지 않는 쪽)."""
+    if telegram_send_throttle is None or not hasattr(telegram_send_throttle, "lane_count"):
+        return "off"  # 감속기 모듈 부재·옛 판 = 예전 동작(fail-open)
+    value = (os.environ.get("CLB_LANE_BUDGET") or "count").strip().lower()
+    if value in LANE_BUDGET_OFF_VALUES:
+        return "off"
+    return "enforce" if value == "enforce" else "count"
+
+
+def lane_budget_counts_method(method: str) -> bool:
+    """받기·조회(getUpdates·getFile·getMe 등)는 세지 않는다."""
+    return method not in FLOOD_GATE_EXEMPT_METHODS and not method.startswith("get")
+
+
+def lane_budget_method_lane(method: str) -> int:
+    """호출부 표식이 없을 때 메서드만으로 정하는 줄."""
+    if method == "sendChatAction":
+        return 5
+    if method.startswith(LANE_BUDGET_P4_PREFIXES) or method == "setMessageReaction":
+        return 4
+    if method == "answerCallbackQuery":
+        return 1  # 사용자이 누른 버튼의 답 — 카드 줄
+    return 3
+
+
+# T-261207-006 — 긴 차단이면 다른 봇(커서 봇)으로 사용자께 한 줄 (리뷰 조치 E).
+# 사고(12/06 20:14~23:50 macOS 노드): 클로드 봇이 3.6시간 막혔는데 「보고가 안 온다」만 보였다. 막힌 봇으로는
+# 알릴 수 없으니 기존 relay-alert.sh 를 엔진 cursor 로 띄운다(백그라운드 — 기다리지 않는다).
+# 차단당 한 번: 풀림 시각(429 받은 때 + retry_after)을 표식 파일에 적고, 같은 풀림 시각(±60초)이면
+# 다시 안 보낸다. getUpdates 가 차단 중 계속 받는 429 도 풀림 시각이 같아 걸러진다. 표식은 쿨다운
+# 스탬프와 같은 디렉터리(FLOOD_COOLDOWN_DIR — TELEGRAM_SEND_STATE_DIR 계약)에 둔다.
+# 끄기 스위치: CLB_FLOOD_ALT_ALERT=0 이면 알림·표식 없음(예전 동작).
+FLOOD_ALT_ALERT_MIN_SECONDS = 300.0
+FLOOD_ALT_ALERT_SAME_BLOCK_SECONDS = 60.0
+FLOOD_ALT_ALERT_MARKER_PREFIX = "claude-bridge-flood-alt-alert-"
+FLOOD_ALT_ALERT_ENGINE = "cursor"
+_FLOOD_ALT_ALERT_LOCK = threading.Lock()
+
+
+def flood_alt_alert_enabled() -> bool:
+    return (os.environ.get("CLB_FLOOD_ALT_ALERT") or "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def flood_alt_alert_marker_path(token_env: str) -> Path:
+    base = Path(os.path.expanduser(os.environ.get("TELEGRAM_SEND_STATE_DIR") or FLOOD_COOLDOWN_DIR))
+    key = hashlib.sha256((token_env or "").encode("utf-8")).hexdigest()[:16]
+    return base / f"{FLOOD_ALT_ALERT_MARKER_PREFIX}{key}.json"
+
+
+def flood_alt_alert_text(retry_after: float, release_at: float, fallback_emoji: str = "") -> str:
+    # 노드 이름은 브릿지 설정과 같은 값(CLB_NODE → 호스트 기본값, Config.from_env 와 같은 순서)에서 얻는다.
+    node = (os.environ.get("CLB_NODE") or node_defaults()[0] or "").strip()
+    label, emoji = node_label_emoji(node)
+    if not label:
+        label, emoji = node, (fallback_emoji or emoji)
+    who = " ".join(part for part in (emoji, label) if part)
+    minutes = max(1, int(round(float(retry_after) / 60.0)))
+    release = datetime.fromtimestamp(release_at, KST).strftime("%H:%M")
+    return (
+        f"{who} 클로드 봇이 텔레그램에 막혔습니다. 약 {minutes}분 뒤 {release}(KST)에 풀립니다. "
+        "그동안 보고는 밀려서 갑니다."
+    ).strip()
+
+
+def flood_alt_alert_maybe(token_env: str, retry_after: float, fallback_emoji: str = "") -> bool:
+    """긴 429 를 받은 자리에서 부른다. True = 알림 프로세스를 띄웠다. 어떤 실패도 밖으로 내지 않는다."""
+    try:
+        retry = float(retry_after)
+        if not (retry > FLOOD_ALT_ALERT_MIN_SECONDS) or math.isinf(retry) or not flood_alt_alert_enabled():
+            return False
+        now = time.time()
+        release_at = now + retry
+        marker = flood_alt_alert_marker_path(token_env)
+        with _FLOOD_ALT_ALERT_LOCK:
+            try:
+                previous = json.loads(marker.read_text(encoding="utf-8")).get("release_at")
+            except Exception:  # noqa: BLE001 - 표식 없음·깨짐 = 이 차단에서 처음
+                previous = None
+            if isinstance(previous, (int, float)) and not isinstance(previous, bool) \
+                    and abs(float(previous) - release_at) <= FLOOD_ALT_ALERT_SAME_BLOCK_SECONDS:
+                return False
+            # 표식을 먼저 남긴다 — 못 남기면 보내지 않는다(차단 중 getUpdates 429 마다 다시 보내는 것 방지).
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            tmp = marker.with_name(marker.name + f".tmp{os.getpid()}")
+            tmp.write_text(
+                json.dumps({"release_at": release_at, "armed_at": now, "retry_after": retry}), encoding="utf-8"
+            )
+            tmp.replace(marker)
+        alert_bin = relay_alert_bin()
+        if not alert_bin.exists():
+            log("TGERR", f"flood alt alert skipped — alert bin missing: {alert_bin.name}")
+            return False
+        text = flood_alt_alert_text(retry, release_at, fallback_emoji)
+        env = dict(os.environ)
+        env["NOTIFY_ANIKI_ENGINE"] = FLOOD_ALT_ALERT_ENGINE
+        subprocess.Popen(  # noqa: S603 - 기다리지 않는다(브릿지 멈춤 금지)
+            [str(alert_bin), text],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        log("TGERR", f"flood alt alert launched via {alert_bin.name} engine={FLOOD_ALT_ALERT_ENGINE} "
+                     f"retry_after={retry:.0f}s")
+        return True
+    except Exception as exc:  # noqa: BLE001 - 알림 실패가 브릿지 동작을 바꾸지 않는다
+        try:
+            log("TGERR", f"flood alt alert failed: {type(exc).__name__}")
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
 def bridge_flood_token_env() -> str:
     """mesh_send 가 이 노드 클로드 봇에 쓰는 route["token_env"] 이름 (값이 아니라 env 이름).
 
@@ -8170,6 +8509,27 @@ class TelegramClient:
         self._flood_last_flush_at = 0.0
         self._flood_flusher: threading.Thread | None = None
         self._flood_token_env = ""
+        # T-261206-176: 고치기 감속 상태(프로세스 안). (chat_id, message_id) 마다 마지막 성공 서명·시각·
+        #   진행 고치기 수·대기 본문. 대기 본문은 브릿지가 enable_edit_coalesce() 로 비우기 스레드를
+        #   붙일 때만 든다 — 단독 클라이언트(시험·도구)는 같은 내용 거르기만 하고 미루지 않는다.
+        self._edit_lock = threading.RLock()
+        self._edit_seen: dict[tuple[str, int], dict[str, Any]] = {}
+        self._edit_key_locks: dict[tuple[str, int], Any] = {}
+        self._edit_tls = threading.local()
+        self.edit_coalesce_holding = False
+        self._edit_flusher_autostart = False
+        self._edit_flusher: threading.Thread | None = None
+        self._edit_wake = threading.Event()
+        # T-261207-004: 줄 예산 로그 묶음(분 단위)과 보관한 글의 줄 기억(비울 때 같은 줄로 판정).
+        self._lane_log_minute = 0
+        self._lane_log_over: dict[tuple[str, str], int] = {}
+        self._lane_held_lanes: dict[str, int] = {}
+        #   세기는 브릿지가 보관함을 붙인 클라이언트만 한다(attach_flood_outbox). 단독 클라이언트
+        #   (시험·도구)가 이 노드의 실제 계수 파일(상태 디렉터리)을 부풀리지 않게.
+        self.lane_budget_attached = False
+        # T-261207-006: 다른 봇 알림은 실제 브릿지(main)가 켠 클라이언트만 보낸다 — 단독 클라이언트
+        #   (시험·도구)가 긴 429 를 흉내 낼 때 진짜 relay-alert 를 띄우지 않게.
+        self.flood_alt_alert_live = False
 
     # ── T-261206-143 쿨다운 문 ─────────────────────────────────────────────
     def flood_token_env(self) -> str:
@@ -8196,9 +8556,21 @@ class TelegramClient:
         except Exception as exc:  # noqa: BLE001 - 스탬프 실패가 발신 판정을 바꾸지 않는다
             log("TGERR", f"flood cooldown arm failed: {type(exc).__name__}")
 
+    def _flood_alt_alert(self, retry_after: float) -> None:
+        """T-261207-006: 300초를 넘는 차단을 다른 봇으로 한 줄 알린다(차단당 1번, 기다리지 않음)."""
+        try:
+            if not getattr(self, "flood_alt_alert_live", False):
+                return
+            if not (float(retry_after) > FLOOD_ALT_ALERT_MIN_SECONDS) or not flood_alt_alert_enabled():
+                return
+            flood_alt_alert_maybe(self.flood_token_env(), retry_after, self.emoji)
+        except Exception as exc:  # noqa: BLE001 - 알림 실패가 발신 판정을 바꾸지 않는다
+            log("TGERR", f"flood alt alert failed: {type(exc).__name__}")
+
     def attach_flood_outbox(self, outbox: "Outbox") -> None:
         self.flood_outbox = outbox
         self.flood_flusher_autostart = True
+        self.lane_budget_attached = True  # T-261207-004
         if self.flood_held_entries():
             self.ensure_flood_flusher()
 
@@ -8329,8 +8701,270 @@ class TelegramClient:
             log("FLOOD", f"held {entry.get('method')} send failed after cooldown; not retried")
         return FLOOD_GATE_FLUSH_SPACING_SECONDS if self.flood_held_entries() else None
 
+    # ── T-261207-004 줄 예산 문 ────────────────────────────────────────────
+    def _lane_log_roll(self, now: float, over: tuple[str, str] | None = None) -> None:
+        """넘친 호출을 분 단위로 모았다가, 그 분이 지난 뒤 첫 호출에서 한 줄로 낸다(로그 폭주 금지)."""
+        minute = int(now // 60)
+        line = ""
+        with self._flood_lock:
+            if minute != self._lane_log_minute:
+                if self._lane_log_over:
+                    verbs: dict[str, list[str]] = {}
+                    for (verb, lane_name), count in sorted(self._lane_log_over.items()):
+                        verbs.setdefault(verb, []).append(f"{lane_name}={count}")
+                    stamp = time.strftime("%H:%M", time.localtime(self._lane_log_minute * 60))
+                    line = " ".join(f"{verb} {' '.join(items)}" for verb, items in verbs.items()) + f" (minute {stamp})"
+                self._lane_log_minute = minute
+                self._lane_log_over = {}
+            if over is not None:
+                self._lane_log_over[over] = self._lane_log_over.get(over, 0) + 1
+        if line:
+            log("LANE", line)
+
+    def _lane_budget_gate(
+        self, method: str, params: dict[str, Any], lane: int, *,
+        holdable: bool, bypass_mesh_cutover: bool = False, flush: bool = False,
+    ) -> dict[str, Any] | None:
+        """줄 예산에 세고(count), enforce 이면 모자랄 때 버리거나 보관한다. None = 통과(호출한다)."""
+        mode = lane_budget_mode() if getattr(self, "lane_budget_attached", False) else "off"
+        if mode == "off":
+            return None
+        rejected = False
+        try:
+            now = time.time()
+            if not lane_budget_counts_method(method):
+                self._lane_log_roll(now)  # 받기 호출은 안 세지만, 지난 분 묶음 로그는 여기서도 낸다
+                return None
+            throttle = telegram_send_throttle
+            token_env = self.flood_token_env()
+            chat = str(params.get("chat_id") or self.chat_id)
+            key = flood_hold_key(method, chat, params)
+            if flush:
+                lane = self._lane_held_lanes.get(key, lane)
+            lane_name = f"P{lane}"
+            droppable = lane >= 4
+            # 버스(mesh_send)로 가는 글은 그쪽이 같은 분 버킷을 스스로 쓴다 — 여기서는 세기만 한다.
+            via_bus = not bypass_mesh_cutover and mesh_cutover_applies(method, params)
+            if mode == "count" or via_bus:
+                if not throttle.lane_count(token_env, chat, lane, method=method, now=now):
+                    verb = "would-drop" if droppable else "would-hold" if holdable else "over"
+                    self._lane_log_roll(now, (verb, lane_name))
+                else:
+                    self._lane_log_roll(now)
+                return None
+            if not droppable and not holdable and not flush:
+                # 카드 고치기·버튼 답·파일처럼 보관할 수 없는 P0~P3 은 막지 않는다. 예산은 쓴다.
+                if throttle.lane_allows(token_env, chat, lane, method=method, now=now):
+                    throttle.lane_consume(token_env, chat, lane, method=method, now=now)
+                    self._lane_log_roll(now)
+                else:
+                    throttle.record_call(token_env, chat, lane, method=method, now=now)
+                    self._lane_log_roll(now, ("over", lane_name))
+                return None
+            if flush and not throttle.lane_allows(token_env, chat, lane, method=method, now=now):
+                rejected = True  # 보관함 재시도(5초마다)는 「버림」으로 다시 세지 않는다
+            elif throttle.lane_consume(token_env, chat, lane, method=method, now=now):
+                if flush:
+                    self._lane_held_lanes.pop(key, None)
+                self._lane_log_roll(now)
+                return None
+            else:
+                rejected = True
+                if not flush:
+                    self._lane_log_roll(now, ("dropped" if droppable else "held", lane_name))
+        except Exception as exc:  # noqa: BLE001 - 예산 계산 실패가 발신을 막지 않는다 (fail-open)
+            if not rejected:
+                name = type(exc).__name__
+                if name not in LANE_BUDGET_FAIL_LOGGED:  # 같은 실패는 프로세스당 한 줄만
+                    LANE_BUDGET_FAIL_LOGGED.add(name)
+                    log("LANE", f"budget gate failed open: {name}")
+                return None
+        if flush:
+            # 비우는 중 예산이 모자람 — 글은 보관함에 남고 비우기가 다음 걸음에 다시 본다.
+            return self._flood_held_payload(method, None)
+        if droppable:
+            self.last_send_error = FLOOD_GATE_DROPPED
+            return {
+                "ok": False, "error_code": 429, "delivery": FLOOD_GATE_DROPPED,
+                "description": f"lane budget: {method} skipped", "result": {},
+            }
+        with self._flood_lock:
+            if len(self._lane_held_lanes) >= LANE_BUDGET_HELD_LANE_MEMORY:
+                self._lane_held_lanes.clear()
+            self._lane_held_lanes[key] = lane
+        self._flood_hold(key, method, chat, dict(params), bypass_mesh_cutover)
+        return self._flood_held_payload(method, None)
+
     def tr(self, source: str, **values: object) -> str:
         return translate(source, getattr(getattr(self, "language", None), "code", ""), **values)
+
+    # ── T-261206-176 고치기 감속 ───────────────────────────────────────────
+    def enable_edit_coalesce(self, *, flusher: bool = True) -> None:
+        """진행 고치기 합치기를 켠다. flusher=False 는 비우기를 호출부가 직접 돌릴 때(시험)."""
+        self.edit_coalesce_holding = True
+        self._edit_flusher_autostart = bool(flusher)
+
+    @contextmanager
+    def progress_edit_scope(self, started_at: float | None):
+        """이 안에서 이 스레드가 내는 editMessageText 는 진행 고치기다. started_at = 턴(묶음) 시작 시각."""
+        previous = getattr(self._edit_tls, "progress_since", None)
+        self._edit_tls.progress_since = float(started_at or 0.0)
+        try:
+            yield
+        finally:
+            self._edit_tls.progress_since = previous
+
+    def edit_requested_at(self, message_id: int, chat_id: object = None) -> float:
+        key = (str(chat_id or self.chat_id), int(message_id or 0))
+        with self._edit_lock:
+            state = self._edit_seen.get(key)
+            return float(state.get("requested_at") or 0.0) if state else 0.0
+
+    def _edit_key_lock(self, key: tuple[str, int]) -> Any:
+        # 같은 메시지의 「바로 내기」와 「대기 본문 비우기」가 엇갈려 옛 본문이 새 본문을 덮지 않게 한다.
+        with self._edit_lock:
+            lock = self._edit_key_locks.get(key)
+            if lock is None:
+                lock = self._edit_key_locks[key] = threading.RLock()
+            return lock
+
+    def _edit_state(self, key: tuple[str, int]) -> dict[str, Any]:
+        """_edit_lock 을 쥔 채로 부른다. 최근 쓴 것을 뒤로 옮기고, 넘치면 대기 본문 없는 옛것부터 잊는다."""
+        state = self._edit_seen.pop(key, None) or {"sig": "", "sent_at": 0.0, "requested_at": 0.0, "progress_sent": 0}
+        self._edit_seen[key] = state
+        overflow = len(self._edit_seen) - EDIT_TRACK_MAX_MESSAGES
+        if overflow > 0:
+            for old_key in [k for k, v in self._edit_seen.items() if k != key and not v.get("pending")][:overflow]:
+                self._edit_seen.pop(old_key, None)
+                self._edit_key_locks.pop(old_key, None)
+        return state
+
+    def _edit_forget(self, chat_id: object, message_id: object) -> None:
+        # 지우는 메시지는 대기 본문·서명을 버린다 — 지운 뒤 뒤끝 고치기가 나가 헛호출하지 않게.
+        try:
+            key = (str(chat_id or self.chat_id), int(message_id))
+        except (TypeError, ValueError):
+            return
+        with self._edit_lock:
+            self._edit_seen.pop(key, None)
+            self._edit_key_locks.pop(key, None)
+
+    def _edit_note_result(self, key: tuple[str, int], sig: str, payload: Any, *, progress: bool) -> None:
+        # 서명은 성공(또는 「not modified」) 응답 뒤에만 바꾼다 — 실패한 본문을 화면 본문으로 믿지 않는다.
+        if not edit_payload_delivered(payload):
+            return
+        with self._edit_lock:
+            state = self._edit_state(key)
+            state["sig"] = sig
+            state["sent_at"] = time.time()
+            if progress:
+                state["progress_sent"] = int(state.get("progress_sent") or 0) + 1
+            pending = state.get("pending")
+            if pending and pending.get("sig") == sig:
+                state.pop("pending", None)
+
+    def _edit_guarded_call(
+        self, method: str, params: dict[str, Any], inner: dict[str, Any], *, completion: bool,
+    ) -> dict[str, Any] | None:
+        # call() 의 한 단계다 — 호출부가 준 메서드·인자를 그대로 다시 넘긴다(새 발신 갈래가 아니다).
+        try:
+            message_id = int(params.get("message_id"))
+        except (TypeError, ValueError):
+            message_id = 0
+        if message_id <= 0:
+            return self.call(method, _edit_inner=True, **inner, **params)
+        key = (str(params.get("chat_id") or self.chat_id), message_id)
+        sig = edit_signature(params)
+        since = getattr(self._edit_tls, "progress_since", None)
+        progress = since is not None and not completion
+        with self._edit_key_lock(key):
+            now = time.time()
+            decision = "send"
+            with self._edit_lock:
+                state = self._edit_state(key)
+                state["requested_at"] = now
+                if state["sig"] == sig:
+                    # 화면이 이미 이 본문이다. 들고 있던 옛 본문도 이 요청보다 오래됐으니 버린다.
+                    state.pop("pending", None)
+                    decision = "unchanged"
+                elif progress and int(state.get("progress_sent") or 0) >= edit_card_max_progress_edits():
+                    decision = "frozen"
+                    first_freeze = not state.get("frozen_logged")
+                    state["frozen_logged"] = True
+                elif progress and self.edit_coalesce_holding:
+                    interval = edit_progress_interval(now - since if since else None)
+                    last = float(state.get("sent_at") or 0.0)
+                    if last and now - last < interval:
+                        merged = int((state.get("pending") or {}).get("merged") or 0) + 1
+                        state["pending"] = {"method": method, "params": dict(params), "inner": dict(inner),
+                                            "sig": sig, "due": last + interval, "merged": merged}
+                        decision = "hold"
+                if decision == "send":
+                    state.pop("pending", None)
+            if decision == "unchanged":
+                payload = {"ok": True, "result": True, "delivery": "skipped_unchanged"}
+                mesh_ledger_record(method, params.get("chat_id"), params.get("text"),
+                                   payload, result="skipped_unchanged", message_id=message_id)
+                return payload
+            if decision == "frozen":
+                if first_freeze:
+                    log("EDIT", f"progress card frozen mid={message_id} after {edit_card_max_progress_edits()} edits")
+                return {"ok": True, "result": True, "delivery": "edit_frozen"}
+            if decision == "hold":
+                self._ensure_edit_flusher()
+                return {"ok": True, "result": True, "delivery": "edit_coalesced"}
+            payload = self.call(method, _edit_inner=True, **inner, **params)
+            self._edit_note_result(key, sig, payload, progress=progress)
+            return payload
+
+    def flush_edit_coalesce(self, now: float | None = None) -> float | None:
+        """간격이 찬 대기 본문을 낸다. 돌려주는 값 = 다음 대기 본문까지 남은 초, None = 대기 본문 없음."""
+        now = time.time() if now is None else now
+        with self._edit_lock:
+            due_keys = [key for key, state in self._edit_seen.items()
+                        if state.get("pending") and float(state["pending"]["due"]) <= now]
+        for key in due_keys:
+            with self._edit_key_lock(key):
+                with self._edit_lock:
+                    state = self._edit_seen.get(key)
+                    pending = state.get("pending") if state else None
+                    if not pending or float(pending["due"]) > now:
+                        continue
+                    state.pop("pending", None)
+                    unchanged = state.get("sig") == pending["sig"]
+                if unchanged:
+                    continue
+                payload = self.call(str(pending["method"]), _edit_inner=True, **pending["inner"], **pending["params"])
+                self._edit_note_result(key, pending["sig"], payload, progress=True)
+                log("EDIT", f"coalesced edit mid={key[1]} merged={pending['merged']} "
+                            f"ok={int(edit_payload_delivered(payload))}")
+        with self._edit_lock:
+            dues = [float(state["pending"]["due"]) for state in self._edit_seen.values() if state.get("pending")]
+        if not dues:
+            return None
+        return max(0.0, min(dues) - now)
+
+    def _ensure_edit_flusher(self) -> None:
+        if not self._edit_flusher_autostart:
+            return
+        thread = None
+        with self._edit_lock:
+            if self._edit_flusher is None or not self._edit_flusher.is_alive():
+                thread = threading.Thread(target=self._edit_flush_loop, name="clb-edit-flush", daemon=True)
+                self._edit_flusher = thread
+        if thread is not None:
+            thread.start()
+        self._edit_wake.set()
+
+    def _edit_flush_loop(self) -> None:
+        while True:
+            self._edit_wake.clear()
+            try:
+                wait = self.flush_edit_coalesce()
+            except Exception as exc:  # noqa: BLE001 - 비우기 한 걸음 실패가 스레드를 죽이지 않는다
+                log("EDIT", f"coalesce flush step failed: {type(exc).__name__}")
+                wait = 1.0
+            self._edit_wake.wait(60.0 if wait is None else max(0.2, min(float(wait), 60.0)))
 
     def call(
         self,
@@ -8355,6 +8989,7 @@ class TelegramClient:
         _feedback_card_part: int | None = None,
         _flood_flush: bool = False,
         _flood_class: str | None = None,
+        _edit_inner: bool = False,
         **params: Any,
     ) -> dict[str, Any] | None:
         # T-261206-143: _flood_flush = 보관함 비우기가 부르는 호출(이미 버림 정책·문을 지난 글).
@@ -8489,6 +9124,48 @@ class TelegramClient:
             )
             if gated is not None:
                 return gated
+        # T-261206-176: 고치기 감속 문(같은 내용 거르기·진행 고치기 합치기) — 버림 정책·쿨다운 문 뒤, 네트워크 앞.
+        #   버림·쿨다운 판정은 요청마다 먼저 내린다(면제 표지는 본문이 같아도 요청마다 다르다).
+        #   _edit_inner = 이 문이 판정하고 다시 부르는 호출(위 두 문을 한 번 더 지나 네트워크로 간다).
+        if (method == "editMessageText" and not _edit_inner and "_edit_lock" in self.__dict__
+                and edit_coalesce_enabled()):
+            inner = {
+                "bypass_mesh_cutover": bypass_mesh_cutover, "_request_timeout": _request_timeout,
+                "_attempts": _attempts, "_wait_on_flood": _wait_on_flood,
+                "_question_completion": _question_completion, "_flow_completion": _flow_completion,
+                "_flow_origin_message_id": _flow_origin_message_id,
+                "_user_reply_to_message_id": _user_reply_to_message_id,
+                "_native_final_origin": _native_final_origin, "_handoff_origin": _handoff_origin,
+                "_computer_use_card": _computer_use_card, "_workspace_trust_card": _workspace_trust_card,
+                "_question_card": _question_card, "_question_card_part": _question_card_part,
+                "_choice_card": _choice_card, "_feedback_card": _feedback_card,
+                "_feedback_card_part": _feedback_card_part, "_flood_flush": _flood_flush,
+                "_flood_class": _flood_class,
+            }
+            return self._edit_guarded_call(method, params, inner, completion=bool(_flow_completion or _question_completion))
+        if method == "deleteMessage" and "_edit_lock" in self.__dict__:
+            self._edit_forget(params.get("chat_id"), params.get("message_id"))
+        # T-261207-004: 줄 예산 문 — 쿨다운 문·고치기 감속 문 뒤(둘에 걸러진 호출은 「실제 호출」이 아니다).
+        #   고치기 감속 문이 다시 부르는 호출(_edit_inner)이 이 문을 지나므로 실제로 나가는 고치기만 센다.
+        #   줄은 위에서 이미 판정한 기존 표식으로 정하고, 표식이 없으면 메서드로만 정한다.
+        if getattr(self, "lane_budget_attached", False) and lane_budget_mode() != "off":
+            if native_final_reply:
+                lane = 0
+            elif (permission_card or workspace_trust_card or choice_card or question_card
+                  or question_card_part or feedback_card or card_completion):
+                lane = 1
+            elif user_reply:
+                lane = 2
+            elif _flood_class == "drop" or (method == "sendMessage" and params.get("disable_notification")):
+                lane = 4  # 장식·조용한 글 — 쿨다운 문(#3052)도 보관하지 않고 버리는 종류
+            else:
+                lane = lane_budget_method_lane(method)
+            gated = self._lane_budget_gate(
+                method, params, lane, holdable=method == "sendMessage" and _flood_class != "drop",
+                bypass_mesh_cutover=bypass_mesh_cutover, flush=_flood_flush,
+            )
+            if gated is not None:
+                return gated
         # bypass_mesh_cutover 는 §7 승인 카드 마감 전용 좁은 문이다 (T-260725-078).
         # 카드 발신은 mesh-event-emit 이 발신 노드 봇 토큰으로 직접 Bot API 를 때리므로
         # 같은 카드의 edit 도 같은 봇·같은 경로여야 한다. 버스로 보내면 이벤트가
@@ -8566,6 +9243,8 @@ class TelegramClient:
                     #   (getUpdates 등)는 자기 retry_after 대로 아래 기존 대기를 그대로 쓴다.
                     retry_after = telegram_retry_after_seconds(body, exc.headers)
                     self._flood_arm(params.get("chat_id"), retry_after)
+                    # T-261207-006: 300초를 넘는 차단은 다른 봇으로 한 줄(차단당 1번, 백그라운드).
+                    self._flood_alt_alert(retry_after)
                     if retry_after > TELEGRAM_FLOOD_WAIT_CAP_SECONDS and method not in FLOOD_GATE_EXEMPT_METHODS:
                         log("TGERR", f"{method} 429 flood retry_after={retry_after:.0f}s; cooldown armed, not sleeping")
                         mesh_ledger_record(method, params.get("chat_id"), params.get("text"), None,
@@ -8628,6 +9307,8 @@ class TelegramClient:
                 log("FLOOD", f"skip {method} upload during flood cooldown ({int(left)}s left)")
                 self.last_send_error = FLOOD_GATE_DROPPED
                 return None
+        # T-261207-004: 파일 발신도 센다(P3). 보관할 수 없으니 enforce 에서도 막지 않는다.
+        self._lane_budget_gate(method, fields, 3, holdable=False)
         boundary = "----clb" + secrets.token_hex(16)
         parts: list[bytes] = []
         for name, value in fields.items():
@@ -8667,6 +9348,7 @@ class TelegramClient:
                 if exc.code == 429 and flood_gate_enabled():
                     retry_after = telegram_retry_after_seconds(body, exc.headers)
                     self._flood_arm(fields.get("chat_id"), retry_after)
+                    self._flood_alt_alert(retry_after)  # T-261207-006
                     if retry_after > TELEGRAM_FLOOD_WAIT_CAP_SECONDS:
                         log("TGERR", f"{method} upload 429 flood retry_after={retry_after:.0f}s; cooldown armed, not sleeping")
                         return None
@@ -10510,6 +11192,10 @@ class TmuxClaudeTransport:
         # 대기를 얹으면 이 결함과 무관한 흐름까지 느려진다(원칙 9 국소).
         time.sleep(submit_settle_seconds())
         self._send_submit_key_unlocked(submit_key)
+        # T-261213-060: Enter 뒤 user 기록이 대화 기록에 써지기까지 틈이 있다. 같은 본 창에 넣는
+        # 다른 입구(슬랙)가 그 틈에 이 턴을 지우지 않게 잠금 안에서 막 넣은 표시를 남긴다.
+        if session_turn_state is not None:
+            session_turn_state.write_inject_marker(clb_injector(), now=time.time(), path=inject_marker_path())
 
     def _submit_prompt_unlocked(self, submit_key: str = "Enter") -> None:
         self.verify()
@@ -12127,6 +12813,10 @@ class Bridge:
                 attach_flood_outbox(self.outbox)
             except Exception as exc:  # noqa: BLE001 - 보관함 연결 실패가 기동을 막지 않는다
                 log("FLOOD", f"flood outbox attach failed: {type(exc).__name__}")
+        # T-261206-176: 진행 고치기 합치기 — 들고 있는 뒤끝 본문은 비우기 스레드가 간격이 차면 낸다.
+        enable_edit_coalesce = getattr(self.telegram, "enable_edit_coalesce", None)
+        if isinstance(self.telegram, TelegramClient) and callable(enable_edit_coalesce):
+            enable_edit_coalesce()
         # Public progress uses the same transcript cursor/outbox as final replies.
         self.public_progress_origin: dict[str, Any] | None = None
         self.public_progress_baseline_at = time.time()
@@ -12158,6 +12848,9 @@ class Bridge:
         self._self_restart_exit_code: int | None = None
         self._self_restart_lock = threading.Lock()
         self.notify_call_stage = True
+        # T-261207-053: only the live bridge arms the 10-minute approval nudge. __new__ stubs stay off
+        # (getattr default), so the older 30-minute SMS tests keep counting only their own launches.
+        self.strategy_nudge_stage = True
         self.question_pending_sig = ""
         self.question_checked_at = float("-inf")
         self.question_capture_ok_at = float("-inf")
@@ -12260,6 +12953,7 @@ class Bridge:
         self.background_output_paths: dict[str, str] = {}
         self.progress_message_id: int = 0
         self.progress_last_render_at: float = 0.0
+        self.progress_dropped_content: str | None = None  # T-261207-026: 정책이 버린 진행판 본문
         self.last_transcript_mtime = 0.0
         self.last_jsonl_read_at = 0.0
         self.last_jsonl_watch_error = ""
@@ -13083,6 +13777,35 @@ class Bridge:
             self.pending.append(item)
         return True
 
+    def maybe_take_meeting_room(self, message: dict[str, Any]) -> bool:
+        """회의방(그룹) 사용자 글을 받은 글 파일에만 적는다 (T-261213-060 2단계).
+
+        True = 이 메시지를 소비했다(대기열·답장·unknown-chat 기록 없음). 본문은 기록에 남기지 않는다.
+        """
+        if meeting_room_inbox is None:
+            return False
+        room_id = meeting_room_chat_id()
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        if not room_id or str(chat.get("id")) != room_id:
+            return False
+        message_id = message.get("message_id")
+        record, reason = meeting_room_inbox.record_from_message(
+            message,
+            owner_id=str(self.config.ack_veto_allowed_user_id or ""),
+            chat_id=room_id,
+            now=time.time(),
+        )
+        if record is None:
+            log("QUEUE", f"meeting_room drop message={message_id} reason={reason}")
+            return True
+        try:
+            meeting_room_inbox.append_record(record)
+        except OSError as exc:
+            log("QUEUE", f"meeting_room inbox write failed err={type(exc).__name__}")
+            return True
+        log("QUEUE", f"meeting_room inbox message={message_id} chars={len(record['text'])}")
+        return True
+
     def maybe_answer_approval_history(self, message: dict[str, Any]) -> bool:
         """결재방 '/결정 [N]' 텍스트 명령에 결정 히스토리를 응답한다 (T-260814-014).
 
@@ -13813,6 +14536,7 @@ class Bridge:
                 continue
             if card.get("session_id") != session_id and not card.get("completion"):
                 card["completion"] = self.tr('그 선택창이 이미 닫혔어요')
+                self.cancel_approval_speech_for_card(card)
             self.question_receipts.append(card)
         # T-261107-009: 고정 장부도 재기동을 넘긴다 — 확정된 고정은 다시 고정하지 않고, 닫힌 카드는 해제한다.
         self.question_pins = []
@@ -16425,6 +17149,8 @@ class Bridge:
 
     def finish_approval_card(self, card: dict[str, Any], text: str, outcome: str) -> None:
         card.update(completion=text, outcome=outcome, edited=False, retry_at=0)
+        # T-261211-124: 만료·이미 닫힘도 이 카드가 띄운 목소리만 끊는다.
+        self.cancel_approval_speech_for_card(card)
         self.persist_state()
         log("CHOICE", f"approval outcome={outcome} message_id={card['message_id']} sig={card['signature']}")
 
@@ -17350,6 +18076,7 @@ class Bridge:
             log("CHOICE", f"injected number={number}+Enter (preview) sig={signature}")
             if card and card.get("signature") == signature:
                 card["submitted"] = True
+                self.cancel_approval_speech_for_card(card)
                 self.persist_state()
             return self.tr('{v0}번을 골랐어요', v0=number)
         send = getattr(self.repl, "send_choice_key", None)
@@ -17363,6 +18090,7 @@ class Bridge:
         log("CHOICE", f"injected number={number} sig={signature}")
         if card and card.get("signature") == signature:
             card["submitted"] = True
+            self.cancel_approval_speech_for_card(card)
             self.persist_state()
         return self.tr('{v0}번을 골랐어요', v0=number)
 
@@ -17691,6 +18419,8 @@ class Bridge:
         for card in list(self.question_receipts):
             if card.get("completion"):
                 # The light follows the native answer, not the Telegram edit.
+                # T-261211-124: cut a voice that is still starting, then drop only this card's lease.
+                self.cancel_approval_speech_for_card(card)
                 self.release_approval_light(card)
             if not card.get("completion") or time.time() < card.get("retry_at", 0):
                 continue
@@ -17815,6 +18545,10 @@ class Bridge:
         """Public builds start no speaker request, so none is released."""
         return None
 
+    def cancel_approval_speech_for_card(self, card: dict[str, Any]) -> None:
+        """Public builds start no speaker request, so none is cancelled."""
+        return None
+
     def poll_approval_speech(self) -> None:
         """Private speaker integration is omitted from public builds."""
         return None
@@ -17836,6 +18570,13 @@ class Bridge:
         escalate_owner_sms = getattr(self, "maybe_escalate_owner_sms", None)
         if escalate_owner_sms is not None:
             escalate_owner_sms()
+        # T-261207-053: the 10-minute approval nudge has its own job; its error never stops this tick.
+        nudge_strategy = getattr(self, "maybe_nudge_strategy", None)
+        if nudge_strategy is not None:
+            try:
+                nudge_strategy()
+            except Exception as exc:  # noqa: BLE001
+                log("STRATEGY_NUDGE", f"error={type(exc).__name__}")
         if not repl_supports_pane_features(self.repl):
             return
         now = time.monotonic()
@@ -18126,6 +18867,7 @@ class Bridge:
                 result = "unconfirmed"
             if result == "sent":
                 card["submitted"] = True
+                self.cancel_approval_speech_for_card(card)
                 self.question_card = None
                 try:
                     self.persist_state()
@@ -18154,6 +18896,7 @@ class Bridge:
             return True
         log("CHOICE", f"freeform answered len={len(answer)} sig={parsed['signature']}")
         card["submitted"] = True
+        self.cancel_approval_speech_for_card(card)
         self.question_card = None
         try:
             self.persist_state()
@@ -19015,6 +19758,8 @@ class Bridge:
             # 결재방 결정 히스토리 명령 (T-260814-014) — 비DM 텍스트 중 유일한 응답 경로.
             # 3중(방·발신자·명령 정확 일치) 전부 참일 때만 소비하고, 나머지는 전부 종전
             # unknown-chat drop 그대로다(fail-closed). REPL 주입은 어느 경우에도 0이다.
+            if self.maybe_take_meeting_room(message):
+                return
             if self.maybe_answer_approval_history(message):
                 return
             self.note_unknown_chat(update, "chat_not_registered")
@@ -19883,6 +20628,45 @@ class Bridge:
         *,
         allow_untracked_auto: bool = False,
     ) -> bool:
+        composer_lock = getattr(self.repl, "composer_lock", None)
+        clear_unlocked = getattr(self.repl, "_clear_composer_unlocked", None)
+        paste_unlocked = getattr(self.repl, "_paste_prompt_unlocked", None)
+        locked = all(callable(method) for method in (composer_lock, clear_unlocked, paste_unlocked))
+
+        def other_door_turn_open() -> bool:
+            # T-261213-060: 잠금 안 첫 지우기(Escape) 앞에서 본다. 슬랙·터미널이 연 턴(다른 입구의
+            # 막 넣은 표시 15초, 끝나지 않은 대화 기록)이면 지우지 않는다. 세션 json 이 30초 넘게
+            # idle 이면 닫힌 턴이다. 자기(텔레그램) 표시는 세지 않는다. 판정 실패 = 종전처럼 넣는다.
+            if session_turn_state is None:
+                return False
+            binding = getattr(self, "session_binding", None)
+            try:
+                return session_turn_state.turn_open(
+                    binding.transcript_path if binding is not None else None,
+                    now=time.time(),
+                    screen_idle_since=self.session_idle_since(),
+                    marker_path=inject_marker_path(),
+                    ignore_who=clb_injector(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                log("INJECT", f"other_door_check_failed error={type(exc).__name__}")
+                return False
+
+        def defer_for_other_door() -> bool:
+            # 가드 거부 길처럼 active_turn 을 비운다. 단 지시는 버리지 않고 대기열 맨 앞에 되돌린다 —
+            # 다음 drain 틱이 다시 시도한다(그 턴이 돌면 busy-inject, 닫히면 한가 주입).
+            with self.lock:
+                if self.active_turn and self.active_turn.queue_id == item.queue_id:
+                    self.active_turn = None
+                if item.queue_id not in self.superseded_queue_ids and not any(
+                    existing.queue_id == item.queue_id for existing in self.pending
+                ):
+                    self.pending.insert(0, item)
+            self.persist_state()
+            self.write_egress_sidecar()
+            log("INJECT", f"other_door_turn_open defer queue={item.queue_id[:10]} update={item.update_id}")
+            return False
+
         if not item.auto_origin:
             def paste_action() -> None:
                 replace_prompt = getattr(self.repl, "replace_prompt", None)
@@ -19893,6 +20677,28 @@ class Bridge:
                         self.repl.clear_composer()
                     self.repl.paste_prompt(prompt)
 
+            if locked:
+                # T-261213-060: 판정은 잠금 안 첫 지우기 앞. tmux 전송의 replace_prompt 는 「잠금 + 지우기
+                # 1회 + 붙여 넣기」라 같은 키를 이 잠금 안에서 보낸다 — 판정과 Escape 사이에 다른 입구가
+                # 못 낀다. replace_prompt 가 없는 전송은 판정만 잠금 안에서 하고 종전 호출을 그대로 쓴다.
+                def locked_paste_action() -> None:
+                    clear_unlocked()
+                    paste_unlocked(prompt)
+
+                with composer_lock():
+                    other_door_open = other_door_turn_open()
+                    if not other_door_open and callable(getattr(self.repl, "replace_prompt", None)):
+                        if self.supersedable_queued_input(item):
+                            return self.paste_with_suggested_kill_guard(
+                                item,
+                                locked_paste_action,
+                                reason="idle_supersede_guard",
+                                allow_untracked_auto=allow_untracked_auto,
+                            )
+                        locked_paste_action()
+                        return True
+                if other_door_open:
+                    return defer_for_other_door()
             if self.supersedable_queued_input(item):
                 return self.paste_with_suggested_kill_guard(
                     item,
@@ -19902,19 +20708,18 @@ class Bridge:
                 )
             paste_action()
             return True
-        composer_lock = getattr(self.repl, "composer_lock", None)
-        clear_unlocked = getattr(self.repl, "_clear_composer_unlocked", None)
-        paste_unlocked = getattr(self.repl, "_paste_prompt_unlocked", None)
-        if all(callable(method) for method in (composer_lock, clear_unlocked, paste_unlocked)):
+        if locked:
             with composer_lock():
-                for _ in range(self.config.composer_clear_retries):
-                    clear_unlocked()
-                return self.paste_with_suggested_kill_guard(
-                    item,
-                    lambda: paste_unlocked(prompt),
-                    reason="idle_pre_paste_guard",
-                    allow_untracked_auto=allow_untracked_auto,
-                )
+                if not other_door_turn_open():
+                    for _ in range(self.config.composer_clear_retries):
+                        clear_unlocked()
+                    return self.paste_with_suggested_kill_guard(
+                        item,
+                        lambda: paste_unlocked(prompt),
+                        reason="idle_pre_paste_guard",
+                        allow_untracked_auto=allow_untracked_auto,
+                    )
+            return defer_for_other_door()
         replace_prompt = getattr(self.repl, "replace_prompt", None)
         if callable(replace_prompt):
             return self.paste_with_suggested_kill_guard(
@@ -21535,6 +22340,13 @@ class Bridge:
         delivered_answer = copy_content_messages[0]
         copy_content_bubbles = copy_content_messages[1:]
         copy_payload_messages = split_copy_payload_messages(delivered_answer)
+        # T-261207-027: 사용 한도 줄은 최종 답과 같은 메시지 끝에만 붙인다(발신 추가 0).
+        #   한 장을 넘기면 빼고, 복붙 콘텐츠는 원문 보존을 위해 건드리지 않는다.
+        final_text = delivered_answer
+        if not copy_payload_messages:
+            header_units = len(f"{getattr(self.telegram, 'emoji', '')}\n".encode("utf-16-le")) // 2
+            budget = min(4096, int(getattr(self.telegram, "chunk_size", 4096) or 4096)) - header_units
+            final_text = final_answer_with_rate_limit_line(delivered_answer, budget)
         reply_to_message_id = active.message_id if active.message_id > 0 and active.source != "voice" else None
         reply_origin = {"_user_reply_to_message_id": reply_to_message_id} if reply_to_message_id else {}
         if self.handoff_matches_active(active) and self.ambient_flow_message_id:
@@ -21557,7 +22369,7 @@ class Bridge:
                         break
                     sent_ids.extend(part_ids)
             elif delivered_answer or not copy_content_bubbles:
-                sent_ids = self.telegram.send(delivered_answer, reply_to_message_id=reply_to_message_id,
+                sent_ids = self.telegram.send(final_text, reply_to_message_id=reply_to_message_id,
                                               **(reply_origin if self.handoff_matches_active(active) else {}))
             else:
                 sent_ids = []
@@ -22576,7 +23388,7 @@ class Bridge:
                             active.flow_message_id = ids[0] if confirmed else 0
                             self.stop_button_sent(active.flow_message_id)
                             # T-260727-076: 하트비트 기준점. 도구 이벤트가 낸 렌더도 '갱신'
-                            # 이므로, 다음 하트비트는 여기서부터 45초를 센다.
+                            # 이므로, 다음 하트비트는 여기서부터 하트비트 간격을 센다.
                             active.flow_last_render_at = time.time()
                             if confirmed:
                                 log("SEND", f"sent flow mirror nonce={active.nonce} mid={active.flow_message_id}")
@@ -22587,17 +23399,19 @@ class Bridge:
                     else:
                         # same turn -> update the existing card in place
                         try:
-                            updated = self.telegram.edit(
-                                active.flow_message_id,
-                                format_flow_mirror(
-                                    active.flow_body,
-                                    node=self.config.node,
-                                    emoji=self.config.emoji,
-                                    **flow_card_title_kwargs(active),
-                                ),
-                                _flow_origin_message_id=active.message_id if active.source != "voice" else None,
-                                **self.stop_button_kwargs(),
-                            )
+                            # T-261206-176: 진행 고치기 — 메시지별 간격 안이면 최신 본문만 들고 있다가 뒤끝에 낸다.
+                            with telegram_progress_edit(self.telegram, active.injected_at or active.sent_at):
+                                updated = self.telegram.edit(
+                                    active.flow_message_id,
+                                    format_flow_mirror(
+                                        active.flow_body,
+                                        node=self.config.node,
+                                        emoji=self.config.emoji,
+                                        **flow_card_title_kwargs(active),
+                                    ),
+                                    _flow_origin_message_id=active.message_id if active.source != "voice" else None,
+                                    **self.stop_button_kwargs(),
+                                )
                             active.flow_last_render_at = time.time()  # T-260727-076 하트비트 기준점
                             result = "edited" if updated is True else "edit-unconfirmed"
                             log("SEND", f"{result} flow mirror nonce={active.nonce} mid={active.flow_message_id}")
@@ -22659,8 +23473,9 @@ class Bridge:
             kwargs = ({"_handoff_origin": self.ambient_handoff_origin}
                       if self.ambient_handoff_origin else {})
             try:
-                ok = self.telegram.edit(self.ambient_flow_message_id,
-                    format_handoff_progress(self.ambient_handoff, self.ambient_flow_body), **kwargs)
+                with telegram_progress_edit(self.telegram, self.ambient_flow_started_at):  # T-261206-176
+                    ok = self.telegram.edit(self.ambient_flow_message_id,
+                        format_handoff_progress(self.ambient_handoff, self.ambient_flow_body), **kwargs)
                 if not ok:
                     log("SEND", "handoff progress edit unconfirmed")
             except Exception as exc:  # noqa: BLE001
@@ -22695,16 +23510,17 @@ class Bridge:
         else:
             # same ambient bout -> update the existing card in place
             try:
-                self.telegram.edit(
-                    self.ambient_flow_message_id,
-                    format_ambient_flow(
-                        self.ambient_flow_body,
-                        node=self.config.node,
-                        emoji=self.config.emoji,
-                        context=self.ambient_directive_body,
-                    ),
-                    **self.stop_button_kwargs(),
-                )
+                with telegram_progress_edit(self.telegram, self.ambient_flow_started_at):  # T-261206-176
+                    self.telegram.edit(
+                        self.ambient_flow_message_id,
+                        format_ambient_flow(
+                            self.ambient_flow_body,
+                            node=self.config.node,
+                            emoji=self.config.emoji,
+                            context=self.ambient_directive_body,
+                        ),
+                        **self.stop_button_kwargs(),
+                    )
                 log("SEND", f"edited ambient flow mid={self.ambient_flow_message_id}")
             except Exception as exc:  # noqa: BLE001
                 log("SEND", f"ambient flow edit failed (non-fatal): {exc}")
@@ -23322,7 +24138,10 @@ class Bridge:
             return False
         now = time.time() if now is None else now
         last = active.flow_last_render_at or active.injected_at or active.sent_at or 0.0
-        if not last or (now - last) < FLOW_HEARTBEAT_SECONDS:
+        if last and edit_coalesce_enabled():
+            # T-261206-176: 흐름 렌더 기준점 밖의 고치기(버튼 바꾸기 등)도 이 카드에 있었으면 이번 하트비트는 건너뛴다.
+            last = max(last, telegram_edit_requested_at(self.telegram, active.flow_message_id))
+        if not last or (now - last) < flow_heartbeat_seconds():
             return False
         # 본문은 그대로 두고 같은 카드를 다시 낸다 — format_flow_mirror 의 헤더 시각이
         # 매 렌더 재계산이라, 본문이 같아도 '갱신' 이 전진한다(T-260727-068 계약).
@@ -23340,9 +24159,11 @@ class Bridge:
             current = self.active_turn
             if not current or current.nonce != nonce or current.flow_closed:
                 return False
-            if self.telegram.edit(active.flow_message_id, body,
-                                  _flow_origin_message_id=active.message_id if active.source != "voice" else None,
-                                  **self.stop_button_kwargs()) is not True:
+            with telegram_progress_edit(self.telegram, active.injected_at or active.sent_at):  # T-261206-176
+                edited = self.telegram.edit(active.flow_message_id, body,
+                                            _flow_origin_message_id=active.message_id if active.source != "voice" else None,
+                                            **self.stop_button_kwargs())
+            if edited is not True:
                 raise RuntimeError("flow heartbeat edit unconfirmed")
         except Exception as exc:  # noqa: BLE001
             active.flow_heartbeat_failures += 1
@@ -23688,8 +24509,9 @@ class Bridge:
             if self.progress_message_id:
                 self.progress_message_id = 0
                 self.progress_last_render_at = 0.0
+            self.progress_dropped_content = None
             return False
-        if self.progress_last_render_at and (now - self.progress_last_render_at) < PROGRESS_BOARD_MIN_INTERVAL:
+        if self.progress_last_render_at and (now - self.progress_last_render_at) < progress_board_min_interval():
             return False
         self.refresh_bg_progress_from_output()
         self.refresh_subagent_progress()
@@ -23703,6 +24525,9 @@ class Bridge:
         if priority_lane_active():
             log_priority_lane_suppress("progress board")
             return False
+        # T-261207-026: 버림·실패·예외도 한 번의 시도로 센다. 종전엔 성공 뒤에만 시각을 남겨, 번호를 못 받은
+        #   새 카드 send 가 0.5초 tick 마다 최소 간격을 그냥 통과해 다시 나갔다.
+        self.progress_last_render_at = now
         try:
             # T-261024-002: 카드 뒤에 새 메시지가 왔으면 카드가 위로 묻혀 안 보인다(10/23 22:53 macOS 노드 카드가
             # 답 2개 위에 묻힘). 옛 카드를 지우고 맨 아래에 새로 올린다. 지우기 실패는 무시한다.
@@ -23716,16 +24541,24 @@ class Bridge:
                     pass
                 self.progress_message_id = 0
             if not self.progress_message_id:
+                # T-261207-026: 정책이 버린 본문과 같으면 다시 보내지 않는다(머리줄 갱신 시각은 빼고 비교).
+                content = body.partition("\n")[2]
+                if content == getattr(self, "progress_dropped_content", None):
+                    return False
                 ids = self.telegram.send(body, silent=True)
                 if not ids:
+                    if getattr(self.telegram, "last_send_error", "") == CLAUDE_OPS_OUTBOUND_DROP:
+                        self.progress_dropped_content = content
                     return False
                 self.progress_message_id = ids[0]
+                self.progress_dropped_content = None
             else:
-                self.telegram.edit(self.progress_message_id, body)
+                # T-261206-176: 진행 고치기 — 묶음 시작(가장 이른 항목) 기준으로 긴 묶음은 간격을 늘린다.
+                with telegram_progress_edit(self.telegram, items[0].started_at or now):
+                    self.telegram.edit(self.progress_message_id, body)
         except Exception as exc:  # noqa: BLE001
             log("SEND", f"progress board render failed (non-fatal): {exc}")
             return False
-        self.progress_last_render_at = now
         return True
 
     def quarantine_line(self, line: bytes, error: str, start: int, end: int) -> None:
@@ -24498,6 +25331,7 @@ def main() -> int:
             telegram = TelegramClient(
                 token, config.chat_id, config.emoji, config.telegram_chunk, state_dir=config.state_dir
             )
+            telegram.flood_alt_alert_live = True  # T-261207-006: 실제 브릿지만 다른 봇 알림을 보낸다
         bridge = Bridge(config, telegram, repl, token)
     except Exception as exc:  # noqa: BLE001
         print(f"configuration error: {exc}", file=sys.stderr)
