@@ -248,6 +248,7 @@ _message('Another screen is covering the terminal input box. Current screen:\n{v
 _message('Bridge delivery failed: the session remained busy past the waiting limit. Send an updated instruction.', '⚠️ 브릿지 전달 실패: 대기(파킹) 한도가 지나도 세션이 비지 않아 지시를 전달하지 못했어요. 최신 상황 기준으로 다시 보내주세요.')
 _message('The session turn ended. Delivering the queued instruction.', '⏳ 브릿지: 세션 턴이 끝나 대기하던 지시를 이어서 전달해요.')
 _message('The earlier instruction was already consumed by the session. Automatic retry was cancelled.', 'ℹ️ 브릿지: 이전 지시가 이미 세션에 소비된 것으로 확인돼 자동 재시도를 취소했어요.')
+_message('⚠️ Bridge: I could not confirm whether your message reached the session, so I did not send it again. If no answer comes, please send it again.', '⚠️ 브릿지: 지시가 세션에 들어갔는지 확인하지 못해 다시 넣지 않았어요. 답이 없으면 다시 보내주세요.')
 _message('Bridge {v0}: newer input arrived, so the earlier instruction was not retried.', 'ℹ️ 브릿지 {v0}: 이후 도착한 최신 입력이 있어 이전 지시의 자동 재시도는 건너뛰었어요.')
 _message('Bridge {v0}: delivery failed and retries are exhausted ({v1}/{v2}). Send an updated instruction.', '⚠️ 브릿지 {v0}: 지시를 노드에 전달하지 못했고 자동 재시도 소진 ({v1}/{v2}) 상태예요. 최신 상황 기준으로 다시 보내주세요.')
 _message('Bridge {v0}: the session is still busy. Delivery will resume after its turn ends (waiting limit: {v1} minutes).', '⏳ 브릿지 {v0}: 세션이 긴 턴을 도는 중이라 지시를 아직 전달하지 못했어요. 턴이 끝나면 자동으로 다시 전달할게요 (대기 한도 {v1}분).')

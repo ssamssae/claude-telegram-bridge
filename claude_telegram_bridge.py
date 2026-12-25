@@ -40,7 +40,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
@@ -4114,6 +4114,10 @@ COMPOSER_TOP_RULE_RE = re.compile(r"^(?:[─▔]{8,}|─{8,} [^─▔]+? ─+)\s
 TRUNCATED_TITLE_TOP_RE = re.compile(r"… ─+\s*$")
 CHOICE_MAX_OPTIONS = 9
 CHOICE_TITLE_MAX = 120
+# T-261225-077: 허가 창의 긴 보기는 좁은 창에서 다음 줄로 접힌다(12/25 macOS 노드 80칸 실측 —
+#   「2. Yes, and always allow access to <폴더> from」 / 「      this project」). 접힌 줄은 보기 글이
+#   시작하는 칸에 맞춰 들여 쓴다. 그 칸과 정확히 같은 들여쓰기의 줄만, 보기 하나에 이 줄 수까지만 잇는다.
+CHOICE_WRAP_MAX_ROWS = 3
 
 # ── 확인창 선언 테이블 (T-260802-100) ─────────────────────────────────────────
 # 'Esc to cancel' 꼬리표가 **없는** 확인창은 ★여기 선언된 것만 통과시킨다.
@@ -4416,6 +4420,31 @@ def parse_computer_use_choice(screen: str):
             "signature": hashlib.sha1(payload.encode()).hexdigest()[:12]}
 
 
+def _choice_wrap_owner(lines, idx: int) -> int:
+    """접힌 보기 줄이면 그 줄이 딸린 보기 줄의 인덱스, 아니면 -1 (T-261225-077).
+
+    접힌 줄 = 빈 줄·가로줄·번호 줄·안내 줄이 아니고, 들여쓰기가 위쪽 보기 글의 시작 칸과 정확히 같다.
+    위로 CHOICE_WRAP_MAX_ROWS 줄 안에서 보기 줄을 만나야 하고, 그 사이 줄도 같은 들여쓰기여야 한다.
+    하나라도 어긋나면 -1 이고 호출부는 종전대로 물러선다.
+    """
+    if not 0 <= idx < len(lines):
+        return -1
+    row = lines[idx]
+    if (not row.strip() or CHOICE_RULE_RE.match(row) or CHOICE_ANY_NUMBER_RE.match(row)
+            or CHOICE_HINT_RE.search(row)):
+        return -1
+    indent = len(row) - len(row.lstrip())
+    for up in range(idx - 1, max(-1, idx - 1 - CHOICE_WRAP_MAX_ROWS), -1):
+        head = CHOICE_OPTION_RE.match(lines[up])
+        if head:
+            return up if head.start(3) == indent else -1
+        other = lines[up]
+        if (not other.strip() or len(other) - len(other.lstrip()) != indent
+                or CHOICE_RULE_RE.match(other) or CHOICE_ANY_NUMBER_RE.match(other)):
+            return -1
+    return -1
+
+
 def parse_pane_choice(screen: str):
     """pane 캡처에서 숫자 선택지 화면을 **구조로** 판정한다.
 
@@ -4461,15 +4490,39 @@ def parse_pane_choice(screen: str):
         if end < 0:
             return None
 
+    # T-261225-077: 접힌 보기 줄은 허가 창에서만 잇는다. 질문 창의 보기 설명 줄도 같은 들여쓰기라
+    #   다른 화면까지 이으면 설명이 보기 글에 붙는다. 선언 확인창은 종전 그대로 둔다.
+    join_wrapped = None
+
+    def wrapped_row(at: int) -> bool:
+        nonlocal join_wrapped
+        if declared or _choice_wrap_owner(lines, at) < 0:
+            return False
+        if join_wrapped is None:
+            join_wrapped = bool(APPROVAL_WAIT_RE.search(screen_status_region(text)))
+        return join_wrapped
+
+    # 마지막 보기가 접혔으면 그 아래 줄(안내 줄·빈 줄 앞까지)을 마지막 보기에 붙인다.
+    wrapped = []
+    probe_from = end + 1
+    while probe_from < hint_idx and len(wrapped) < CHOICE_WRAP_MAX_ROWS and wrapped_row(probe_from):
+        wrapped.append(lines[probe_from].strip())
+        probe_from += 1
+    wrapped.reverse()  # 아래 걷기는 거꾸로 모으므로 순서를 맞춘다
+
     collected = []
     idx = end
     while idx >= 0:
         matched = CHOICE_OPTION_RE.match(lines[idx])
         if not matched:
+            if wrapped_row(idx):
+                wrapped.append(lines[idx].strip())
+                idx -= 1
+                continue
             break
-        collected.append(
-            (int(matched.group(2)), matched.group(3).strip(), bool(matched.group(1)))
-        )
+        label = " ".join([matched.group(3).strip()] + wrapped[::-1])
+        wrapped = []
+        collected.append((int(matched.group(2)), label, bool(matched.group(1))))
         idx -= 1
     collected.reverse()
 
@@ -4703,8 +4756,27 @@ _APOSTROPHES = str.maketrans({"\u2019": "'", "\u2018": "'"})
 APPROVAL_HANGUL_RE = re.compile(r"[가-힣]")
 
 
-def approval_option_ko(label: str) -> str:
-    """승인창 선택지 → 한국어 단추 글. 모르는 꼴은 원문 그대로 둔다."""
+def _approval_folder_tail(path: str) -> str:
+    """단추에 실을 폴더 이름 — 길면 어느 폴더인지 알아볼 끝쪽만 남긴다 (T-261225-077).
+
+    단추 글은 48자에서 잘린다. 뒤의 「읽기는 안 묻기」까지 보이려면 폴더는 이만큼이 끝이다.
+    """
+    limit = 20
+    if len(path) <= limit:
+        return path
+    parts = [part for part in path.split("/") if part]
+    for count in (2, 1):
+        tail = "…/" + "/".join(parts[-count:])
+        if len(tail) <= limit:
+            return tail
+    return "…" + path.rstrip("/")[-(limit - 1):]
+
+
+def approval_option_ko(label: str, short: bool = False) -> str:
+    """승인창 선택지 → 한국어 단추 글. 모르는 꼴은 원문 그대로 둔다.
+
+    short=True 는 단추용이다. 폴더 이름만 줄인다(카드 본문에는 폴더 전체가 나온다).
+    """
     text = str(label or "").strip()
     low = text.translate(_APOSTROPHES).lower()
     if low == "yes":
@@ -4719,6 +4791,18 @@ def approval_option_ko(label: str) -> str:
         return "예, 다음부터 같은 것은 안 묻기"
     if low.startswith("yes, allow all edits"):
         return "예, 이번 세션 동안 파일 수정은 안 묻기"
+    # T-261225-077: 어느 폴더를 계속 열어 주는지 보여야 누를 수 있다(12/25 macOS 노드 80칸 시험).
+    m = re.match(r"yes, (and always allow access to|allow reading from)\s+(.+?)\s+(from this project|during this session)$", low)
+    if m:
+        target = text[m.start(2):m.end(2)]
+        target = _approval_folder_tail(target) if short else target
+        what = "읽기는" if m[1].startswith("allow reading") else "접근은"
+        when = "이번 세션 동안" if m[3] == "during this session" else "다음부터"
+        return f"예, {when} 「{target}」 {what} 안 묻기"
+    if low.startswith("yes, and switch to auto mode"):
+        return "예, 그리고 자동 모드로 바꾸기"
+    if low.startswith("yes, and switch to accept edits"):
+        return "예, 그리고 파일 수정은 안 묻는 모드로 바꾸기"
     if low.startswith("yes, and always allow"):
         return "예, 다음부터 이 접근은 안 묻기"
     if low.startswith("no, and tell claude"):
@@ -4903,7 +4987,7 @@ def choice_keyboard(parsed, translate=lambda text: text):
     checked = set(parsed.get("checked") or ())
     buttons = []
     for num, label in parsed["options"]:
-        text = f"{num}. {approval_option_ko(label) if parsed.get('hints') else label}"
+        text = f"{num}. {approval_option_ko(label, short=True) if parsed.get('hints') else label}"
         if multi:
             text = ("✅ " if num in checked else "⬜ ") + text
         if len(text) > 48:
@@ -8191,16 +8275,36 @@ def copy_payload_dedup_key(text: str) -> str:
     return f"copy_payload:{digest}"
 
 
+_NATIVE_INTERRUPT_TEXTS = (
+    "[Request interrupted by user]",
+    "[Request interrupted by user for tool use]",
+)
+
+
+def _interrupt_text_fragment(content: Any) -> bool:
+    # A harness stop is one text fragment. A person typing the same words is a string.
+    return (
+        isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+        and str(content[0].get("text") or "").strip() in _NATIVE_INTERRUPT_TEXTS
+    )
+
+
 def is_native_interruption(record: dict[str, Any]) -> bool:
     message = record.get("message")
-    return bool(
+    if not (
         record.get("type") == "user" and isinstance(message, dict)
         and message.get("role") == "user"
         and not record.get("isSidechain") and not record.get("isMeta")
-        and (not record.get("promptId") or record.get("interruptedMessageId"))
-        and content_text(message.get("content")).strip() in {
-            "[Request interrupted by user]", "[Request interrupted by user for tool use]",
-        }
+    ):
+        return False
+    content = message.get("content")
+    # T-261225-019: 2.1.34x tool-use stops keep promptId and omit interruptedMessageId.
+    # The string form still needs that id, so a person typing the same sentence is not a stop.
+    if _interrupt_text_fragment(content):
+        return True
+    return bool(
+        (not record.get("promptId") or record.get("interruptedMessageId"))
+        and content_text(content).strip() in _NATIVE_INTERRUPT_TEXTS
     )
 
 
@@ -11476,10 +11580,23 @@ class TmuxClaudeTransport:
         # 제출키는 escape 없이 제출된다. 사용자 백슬래시 원문은 보존.
         if buffer.endswith("\\"):
             buffer += "\n"
-        self.tmux("load-buffer", "-", input_text=buffer)
-        self.tmux("paste-buffer", "-p", "-t", self.resolve_pane_target())
+        # T-261225-072: 이름 없는 버퍼는 같은 tmux 서버의 다른 붙이기와 섞인다. 호출마다 제 이름을 쓴다.
+        name = f"clb-paste-{os.getpid()}-{secrets.token_hex(8)}"
+        self.tmux("load-buffer", "-b", name, "-", input_text=buffer)
+        try:
+            self.tmux("paste-buffer", "-p", "-d", "-b", name, "-t", self.resolve_pane_target())
+        except BaseException:
+            self._drop_paste_buffer(name)
+            raise
         time.sleep(0.1)
         return True
+
+    def _drop_paste_buffer(self, name: str) -> None:
+        """붙이지 못한 제 버퍼를 지운다. 이미 지워졌으면 그대로 둔다."""
+        try:
+            self.tmux("delete-buffer", "-b", name)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _composer_screen_unlocked(self) -> str:
         """지금 보이는 화면(색 있는 채). 못 읽으면 "". 위로 지나간 옛 입력칸을 안 보려고 기록은 한 줄만 붙는다."""
@@ -19796,6 +19913,67 @@ class Bridge:
         ]
         return "\n".join(lines)
 
+    def landing_rescan_item(self, item: QueueItem) -> QueueItem:
+        """재확인에 쓸 항목 — received_at 을 장부에 적힌 가장 이른 값으로 되돌린다 (T-261225-077).
+
+        장부 첫 줄은 글이 큐에 들어올 때 적힌다. 텔레그램 발신 시각(sent_at)이 있으면 그것도 후보다.
+        둘 다 없거나 지금 값보다 늦으면 받은 항목 그대로 돌려준다.
+        """
+        stamps = [float(item.sent_at)] if item.sent_at and item.sent_at > 0 else []
+        try:
+            for record in self.queue.records_for_queue_id(item.queue_id):
+                received = record.get("received_at")
+                if isinstance(received, (int, float)) and received > 0:
+                    stamps.append(float(received))
+        except Exception as exc:  # noqa: BLE001
+            log("QUEUE", f"landing anchor lookup failed queue={item.queue_id}: {exc}")
+        earliest = min(stamps) if stamps else 0.0
+        if earliest <= 0 or (item.received_at and earliest >= item.received_at):
+            return item
+        return dataclass_replace(item, received_at=earliest)
+
+    def transcript_landing_unreadable(self, item: QueueItem | None = None) -> bool:
+        """묶인 대화 기록에서 착지 여부를 가릴 수 없으면 True (T-261225-077).
+
+        ① 파일을 열지 못한다.
+        ② (item 을 준 경우) 파일이 재확인 창(CLB_TRANSCRIPT_RESCAN_BYTES)보다 크고, 창이 이 글을 받은
+           때까지 덮는지 알 수 없다. 재확인(transcript_consumed_record_for_item)은 파일 끝의 창만 읽는다.
+           착지 뒤에 큰 도구 결과가 쌓이면 착지 기록이 창 앞으로 밀리고, 「기록에 없음」으로 읽혀 같은
+           글이 다시 들어갔다(수정 라운드 1 재현 — 착지 뒤 1MB 도구 결과 다섯 줄).
+           창 안 첫 기록의 시각이 받은 때보다 앞이면(재확인의 시각 가드와 같은 2초 여유) 받은 뒤의
+           기록은 모두 창 안에 있다 → False. 그렇지 않거나 시각을 읽지 못하면 True.
+           첨부 기록은 건너뛴다 — 시각이 적힌 때보다 앞선다(사람 글 첨부가 enqueue 보다 몇 초 앞).
+        묶인 세션이 아예 없을 때는 False 다 — 그 경우의 유한 재시도는 기존 계약이다
+        (test_busy_inject_native_queue_attachment_timeout_requeues_terminal ·
+        test_busy_inject_attachment_timeout_still_requeues_when_queue_stalled).
+        """
+        binding = self.session_binding
+        if not binding:
+            return False
+        window = int_env("CLB_TRANSCRIPT_RESCAN_BYTES", 4_194_304, minimum=0)
+        try:
+            with binding.transcript_path.open("rb") as fh:
+                size = fh.seek(0, os.SEEK_END)
+                if item is None or window <= 0 or size <= window:
+                    return False
+                reference_at = item.received_at or item.native_queue_seen_at
+                fh.seek(size - window)
+                fh.readline()  # 부분 줄 건너뜀 — 재확인과 같은 시작점
+                for raw in fh:
+                    try:
+                        record = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict) or record.get("type") == "attachment":
+                        continue
+                    first_at = record_timestamp_seconds(record)
+                    if first_at is None:
+                        continue
+                    return first_at + 2.0 >= reference_at
+                return True
+        except OSError:
+            return True
+
     def transcript_consumed_record_for_item(self, item: QueueItem) -> dict[str, Any] | None:
         """T-260718-046 (b): terminal 실패 확정 직전의 지연 관측 폴백.
 
@@ -20014,11 +20192,46 @@ class Bridge:
         # 3중 배달 실사고). 실패 확정 직전 transcript tail 을 직접 재스캔하는 지연 관측
         # 폴백으로 착탄 실증을 한 번 더 찾는다.
         transcript_record: dict[str, Any] | None = None
+        # T-261225-077: 재확인의 기준 시각을 「이 글이 큐에 처음 들어온 시각」으로 되돌린다. 활성 턴에서
+        #   만든 item 은 received_at 자리에 injected_at 이 들어오고, 그 값은 승격·연장 때 다시 찍힌다.
+        #   앞 턴에 합쳐져 착지한 기록은 그보다 앞이라 재확인이 건너뛰었고 같은 글이 다시 들어갔다.
+        landing_unverified = False
         if not item.user_uuid and not consumed_record:
+            rescan_item = item
             try:
-                transcript_record = self.transcript_consumed_record_for_item(item)
+                rescan_item = self.landing_rescan_item(item)
+                transcript_record = self.transcript_consumed_record_for_item(rescan_item)
             except Exception as exc:  # noqa: BLE001
                 log("QUEUE", f"terminal transcript-rescan failed queue={item.queue_id}: {exc}")
+                landing_unverified = True
+            if not transcript_record and not landing_unverified:
+                landing_unverified = self.transcript_landing_unreadable(rescan_item)
+        if (
+            landing_unverified
+            and not transcript_record
+            and item.busy_injected
+            and item.native_queue_seen_at > 0
+        ):
+            # 클로드 코드가 이 글을 대기열에 받은 것까지는 봤는데(enqueue), 묶인 대화 기록을 열지 못했거나
+            #   재확인이 예외로 끝났거나 기록이 재확인 창보다 커서 창이 받은 때까지 덮는지 몰라 착지를 가릴
+            #   수 없다. 들어갔을 수 있는 글을 다시 넣으면 같은 일을 두 번 한다 — 안내만 한다. 받은 뒤의
+            #   기록을 다 읽었고 거기에 없으면(또는 묶인 세션이 없으면) 종전대로 재시도한다.
+            self.queue.append_status(
+                item,
+                status,
+                retry_cancelled=True,
+                retry_from_status=status,
+                retry_reason="landing_unverified",
+                error=sanitize_text(error, limit=500),
+            )
+            try:
+                self.telegram.send(
+                    self.tr('⚠️ 브릿지: 지시가 세션에 들어갔는지 확인하지 못해 다시 넣지 않았어요. 답이 없으면 다시 보내주세요.')
+                )
+            except Exception as exc:  # noqa: BLE001
+                log("QUEUE", f"terminal unverified notice failed: {exc}")
+            log("QUEUE", f"directive {status} retry withheld; landing unverified queue={item.queue_id}")
+            return None
         if item.user_uuid or consumed_record or transcript_record:
             if consumed_record:
                 consumed_at = self.sidecar_consumed_at(consumed_record)
@@ -22611,6 +22824,93 @@ class Bridge:
         log("JSONL", f"attachment nonce seen {nonce}")
         return True
 
+    # T-261225-077: 붙여 넣은 때부터 제출까지 걸린 시간만큼 착지 기록 시각이 주입 시각보다 앞선다.
+    QUEUED_COMMAND_BODY_ACTIVE_SLACK_SECONDS = 30.0
+
+    def mark_queued_command_body_seen(self, record: dict[str, Any]) -> bool:
+        """하던 턴에 합쳐진 우리 글의 착지 기록(queued_command)을 본문으로 알아본다 (T-261225-077).
+
+        클로드 코드는 일하는 중에 받은 글을 type=attachment / queued_command(commandMode=prompt)로
+        적고, 대기열에는 remove(reason=absorbed_mid_turn)를 남긴다(이 노드 2.1.331~2.1.357 실측).
+        사람 글은 이 기록의 시각이 enqueue 기록보다 몇 초 앞선다(12/25 01:52 실측 38.689초 / 41.737초).
+        그래서 시각이 똑같아야 맞추는 mark_native_queue_attachment_seen 이 놓치고, 논스가 안 보이는
+        모드에서 훅 표식까지 없으면 착지를 끝내 모른다 — 앞 턴이 끝난 뒤 이 글을 다음 턴 주인으로
+        올렸다가 60초 뒤 「전달 실패 … 자동 재시도 1/2」로 같은 글을 다시 넣었다(12/25 macOS 노드).
+        여기서 착지를 적어 두면 busy_inject_landed_in_ended_turn 이 그 턴이 끝났을 때 닫는다.
+        오매칭은 본문 해시 일치 + 큐에 들어온 시각 뒤라는 두 조건이 막는다.
+        """
+        attachment = record.get("attachment")
+        if not isinstance(attachment, dict):
+            return False
+        if attachment.get("type") != "queued_command" or attachment.get("commandMode") != "prompt":
+            return False
+        if record.get("isSidechain") or record.get("isMeta"):
+            return False
+        user_uuid = str(record.get("uuid") or "")
+        body = attachment_prompt_text(attachment)
+        if not user_uuid or not body or NONCE_RE.search(body):
+            return False
+        user_seen_at = record_timestamp_seconds(record) or time.time()
+        body_hashes = transcript_prompt_hashes(body)
+        active_item: QueueItem | None = None
+        pending_item: QueueItem | None = None
+        with self.lock:
+            active = self.active_turn
+            if active and active.busy_injected and not active.user_uuid:
+                # 활성 턴의 injected_at 은 승격·연장 때 다시 찍힌다. 보낸 시각이 있으면 그것을 쓴다.
+                stamps = [stamp for stamp in (active.injected_at, active.native_queue_seen_at) if stamp > 0]
+                anchor = active.sent_at if active.sent_at > 0 else (
+                    min(stamps) - self.QUEUED_COMMAND_BODY_ACTIVE_SLACK_SECONDS if stamps else 0.0)
+                candidate = self.queue_item_for_active(active)
+                if (user_seen_at + 2.0 >= anchor
+                        and prompt_sha256(self.sidecar_visible_prompt(candidate)) in body_hashes):
+                    active.user_uuid = user_uuid
+                    active.user_seen_at = user_seen_at
+                    active.native_queue_attached = True
+                    if active.native_queue_seen_at <= 0:
+                        active.native_queue_seen_at = user_seen_at
+                    active_item = self.queue_item_for_active(active)
+            if active_item is None:
+                for item in self.pending:
+                    if not item.busy_injected or item.user_uuid:
+                        continue
+                    if user_seen_at + 2.0 < item.received_at:
+                        continue
+                    if prompt_sha256(self.sidecar_visible_prompt(item)) not in body_hashes:
+                        continue
+                    item.user_uuid = user_uuid
+                    item.user_seen_at = user_seen_at
+                    item.native_queue_attached = True
+                    if item.native_queue_seen_at <= 0:
+                        item.native_queue_seen_at = user_seen_at
+                    pending_item = item
+                    break
+        if active_item:
+            self.queue.append_status(
+                active_item,
+                "user_jsonl_seen",
+                user_uuid=user_uuid,
+                user_seen_at=user_seen_at,
+                queued_command_body=True,
+            )
+        elif pending_item:
+            self.queue.append_status(
+                pending_item,
+                "enqueued",
+                busy_inject=True,
+                jsonl_seen=True,
+                queued_command_body=True,
+                user_uuid=user_uuid,
+                user_seen_at=user_seen_at,
+            )
+        else:
+            return False
+        self.persist_state()
+        self.write_egress_sidecar()
+        self.note_native_queue_progress()
+        log("JSONL", f"queued_command body seen {(active_item or pending_item).nonce}")
+        return True
+
     def remember_native_queue_enqueue(self, record: dict[str, Any]) -> bool:
         if record.get("operation") != "enqueue":
             return False
@@ -23662,6 +23962,8 @@ class Bridge:
             if self.mark_native_queue_attachment_seen(record):
                 return
             if self.mark_attachment_nonce_seen(record):
+                return
+            if self.mark_queued_command_body_seen(record):
                 return
             # Busy native input lands as queued_command, not a user record.
             # Enqueue alone is insufficient; this consumed attachment owns receipt.
