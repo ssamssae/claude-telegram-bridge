@@ -42,7 +42,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
 
 if str(Path(__file__).resolve().parent) not in sys.path:
@@ -911,6 +911,17 @@ SYNTHETIC_LIMIT_TURN_NOTICE = (
     "모델 한도에 걸려 이 턴이 끝났어요. "
     "/model 로 바꾸거나 한도가 풀린 뒤 다시 보내 주세요."
 )
+# T-261219-063: not every synthetic API-error record is a limit. A login switch
+# writes apiError "stored_login_refused" ("This session belongs to another
+# account…"); the limit notice on it told the owner a limit had run out.
+SYNTHETIC_ACCOUNT_TURN_NOTICE = (
+    "계정이 바뀌어 이 대화를 이어 쓸 수 없어 이 턴이 끝났어요. 한도 문제는 아니에요. "
+    "창에서 쓸 계정을 고르거나 새 대화로 다시 보내 주세요."
+)
+SYNTHETIC_ERROR_TURN_NOTICE = (
+    "Claude Code 오류로 이 턴이 끝났어요. 한도 문제는 아니에요. "
+    "위 원문을 확인한 뒤 다시 보내 주세요."
+)
 FEEDBACK_SURVEY_HEADERS = {
     "How is Claude doing this session?",
     "How is Claude doing this session? (optional)",
@@ -947,6 +958,11 @@ def int_env(name: str, default: int, minimum: int = 0) -> int:
     except (TypeError, ValueError):
         return default
     return value if value >= minimum else default
+
+
+def owner_call_after_seconds() -> int:
+    """전화 도우미 전화까지 기다리는 초. 기본 1800(30분). 환경 값이 60 미만이면 기본값이다."""
+    return int_env("CLB_OWNER_CALL_AFTER_SECONDS", 1800, minimum=60)
 
 
 def float_env(name: str, default: float, minimum: float = 0.0) -> float:
@@ -1930,6 +1946,12 @@ def submit_key_interval_seconds() -> float:
     return float_env("CLB_SUBMIT_KEY_INTERVAL_SECONDS", 0.3)
 
 
+def submit_screen_guard_enabled() -> bool:
+    # T-261224-119: 0 이면 붙여 넣기·첫 제출키 앞에서 입력칸을 확인하지 않는다(되풀이는 그래도 글이
+    #   남아 있을 때만 친다). 클로드 코드가 입력칸 모양을 바꿔 확인이 늘 실패할 때 쓰는 비상 스위치다.
+    return bool_env("CLB_SUBMIT_SCREEN_GUARD", True)
+
+
 def busy_inject_promote_idle_stale_seconds() -> float:
     return float_env("CLB_BUSY_INJECT_PROMOTE_IDLE_STALE_SECONDS", 60.0)
 
@@ -1945,6 +1967,13 @@ def claude_sessions_dir() -> Path:
     # Claude Code 가 세션마다 쓰는 ~/.claude/sessions/<pid>.json 위치(테스트는 env 로 바꾼다).
     raw = os.environ.get("CLB_CLAUDE_SESSIONS_DIR", "").strip()
     return Path(raw).expanduser() if raw else Path.home() / ".claude" / "sessions"
+
+
+def read_claude_session_status(path: Path) -> dict[str, Any]:
+    try:
+        return read_json(path) or {}
+    except ValueError:
+        return {}
 
 
 def orphaned_final_answer_ttl_seconds() -> float:
@@ -2051,7 +2080,7 @@ def composer_input_line(screen: str) -> tuple[str | None, str | None]:
     for index in range(len(lines) - 2, 0, -1):
         stripped = lines[index].strip()
         if not stripped.startswith("❯") or not (
-                COMPOSER_TOP_RULE_RE.match(lines[index - 1].strip()) and CHOICE_RULE_RE.match(lines[index + 1].strip())):
+                composer_top_border(lines, index - 1) and CHOICE_RULE_RE.match(lines[index + 1].strip())):
             continue
         menu = next((line.strip() for line in lines[index + 2:] if line.strip()), "")
         words = menu[1:].split() if menu.startswith("❯") else []
@@ -2061,6 +2090,8 @@ def composer_input_line(screen: str) -> tuple[str | None, str | None]:
 
 # Claude Code TUI 가 여러 줄 paste 를 접어 보여 주는 placeholder (예: "[Pasted text #1 +12 lines]").
 COMPOSER_PASTED_PLACEHOLDER_RE = re.compile(r"\[pasted text[^\]]*\]", re.IGNORECASE)
+# 한 줄 글도 이 길이를 넘으면 접힐 수 있다 (T-261224-119).
+COMPOSER_PASTED_LONG_LINE_CHARS = 300
 # 이 길이 미만의 조각(슬래시 '/'·한두 글자)은 지시문과의 우연 일치 위험이 커서 재제출 근거로 안 쓴다.
 COMPOSER_RESIDUAL_MATCH_MIN_CHARS = 16
 
@@ -2082,11 +2113,85 @@ def composer_residual_matches_prompt(residual: str, prompt: str) -> bool:
         return True
     if COMPOSER_PASTED_PLACEHOLDER_RE.fullmatch(residual_norm):
         # 주입 직전에 composer 를 비우므로, 여러 줄 지시문일 때의 placeholder 는 우리 paste 다.
-        return "\n" in prompt
+        # T-261224-119: 한 줄이라도 길면 접힌다(2.1.358 실측: 297자는 그대로, 900자는 「[Pasted text #2]」).
+        return "\n" in prompt or len(prompt) > COMPOSER_PASTED_LONG_LINE_CHARS
     core = residual_norm.rstrip("…").strip()
     if len(core) < COMPOSER_RESIDUAL_MATCH_MIN_CHARS:
         return False
     return prompt_norm.startswith(core) or prompt_norm.endswith(core) or core in prompt_norm
+
+
+class SubmitBlocked(RuntimeError):
+    """입력칸에 우리 글이 안 보여서 제출키를 치지 않았다 (T-261224-119).
+
+    pasted=False 는 붙여 넣기 전에 멈춘 것이다(화면에 우리 글이 없다). True 는 붙여 넣은 뒤다.
+    어느 쪽이든 글은 제출되지 않았다 — 부르는 쪽이 줄로 되돌리거나 실패를 알린다.
+    """
+
+    def __init__(self, reason: str, *, pasted: bool) -> None:
+        super().__init__(f"submit blocked: {reason}")
+        self.reason = reason
+        self.pasted = pasted
+
+
+# 붙여 넣은 뒤에 글이 안 보여 되돌린 횟수가 여기에 이르면 실패로 알린다.
+SUBMIT_BLOCKED_PASTED_MAX = 3
+# 입력칸에 글이 있으면 클로드 코드(2.1.358 실측)는 질문·허가 창에 초점을 주지 않고 이 줄을 보인다.
+# 입력칸이 비는 순간 창이 초점을 받는다.
+COMPOSER_HOLDS_DIALOG_RE = re.compile(r"(?i)send or clear your message to answer")
+# 글이 입력칸보다 길면 윗선이 이렇게 바뀌고 「❯」 줄은 위로 밀려 안 보인다(2.1.358, 52×18 창에 700자 실측).
+COMPOSER_SCROLLED_TOP_RE = re.compile(r"^─+ ↑ \d+ more ─+$")
+_COMPOSER_INVISIBLE_RE = re.compile(r"[\s\u200b-\u200d\u2060\ufe0e\ufe0f\ufeff]+")
+
+
+def composer_box_text(ansi_screen: str) -> str | None:
+    """입력칸(윗선과 아랫선 사이) 글 전부. 비었거나 흐린 제안뿐이면 "", 입력칸이 안 보이면 None (T-261224-119).
+
+    composer_input_line 은 한 줄 입력칸만 읽는다. 여러 줄 글도 봐야 해서 아랫선까지 모은다. 색 있는 캡처를 받는다.
+    """
+    lines = [line.rstrip() for line in strip_ansi_control(ansi_screen or "").splitlines()]
+    for index in range(len(lines) - 2, -1, -1):
+        scrolled = bool(COMPOSER_SCROLLED_TOP_RE.match(lines[index].strip()))
+        if not scrolled and not (
+                composer_top_border(lines, index) and lines[index + 1].lstrip().startswith(CHOICE_SELECTED_MARK)):
+            continue
+        end = next((j for j in range(index + 2, len(lines)) if CHOICE_RULE_RE.match(lines[j].strip())), None)
+        if end is None:
+            continue
+        text = "\n".join(lines[index + 1:end]).strip()
+        if scrolled:
+            return text
+        text = text[1:].strip()
+        return "" if text and composer_suggestion_text(ansi_screen) else text
+    return None
+
+
+def composer_box_holds_prompt(box: str | None, prompt: str) -> bool:
+    """입력칸 글이 우리가 붙인 글(또는 창에 다 안 들어온 그 조각)인가. 줄바꿈 자리는 화면이 정하므로 공백을 빼고 본다."""
+    if not box:
+        return False
+    if composer_residual_matches_prompt(box, prompt):
+        return True
+    shown, ours = _COMPOSER_INVISIBLE_RE.sub("", box), _COMPOSER_INVISIBLE_RE.sub("", prompt)
+    return bool(shown) and (shown == ours or (len(shown) >= COMPOSER_RESIDUAL_MATCH_MIN_CHARS and shown in ours))
+
+
+def composer_overflow_holds_prompt(ansi_screen: str, prompt: str) -> bool:
+    """입력칸이 화면보다 길어 윗선과 「❯」 줄이 화면 밖으로 밀렸고, 화면 맨 위부터 첫 가로줄까지가 모두 우리 글인가.
+
+    전체 화면 모드가 아닌 창은 입력칸 높이에 상한이 없다(2.1.358 실측: 80×22 창에 800자, T-261225-035).
+    첫 제출키 앞에서만 쓴다 — 보낸 뒤에는 같은 글이 대화 기록에도 보여서, 창의 윗선 위에 우리 글만 있을 수 있다.
+    """
+    lines = [line.strip() for line in strip_ansi_control(ansi_screen or "").splitlines()]
+    end = next((index for index, line in enumerate(lines) if CHOICE_RULE_RE.match(line)), None)
+    if end is None:
+        return False
+    ours = _COMPOSER_INVISIBLE_RE.sub("", prompt)
+    for start in (0, 1):  # 맨 윗줄은 화면 위로 지나간 기록 한 줄이라 우리 글이 아닐 수 있다
+        shown = _COMPOSER_INVISIBLE_RE.sub("", "".join(lines[start:end])).removeprefix(CHOICE_SELECTED_MARK)
+        if len(shown) >= COMPOSER_RESIDUAL_MATCH_MIN_CHARS and shown in ours:
+            return True
+    return False
 
 
 def send_now_composer_has_draft(ansi_screen: str) -> bool:
@@ -2098,7 +2203,7 @@ def send_now_composer_has_draft(ansi_screen: str) -> bool:
     lines = ansi_screen.splitlines()
     plain = [strip_ansi_control(line) for line in lines]
     for idx in range(len(lines) - 2, -1, -1):
-        if (not COMPOSER_TOP_RULE_RE.match(plain[idx])
+        if (not composer_top_border(plain, idx)
                 or not plain[idx + 1].lstrip().startswith(CHOICE_SELECTED_MARK)
                 or CHOICE_OPTION_RE.match(plain[idx + 1])):
             continue
@@ -2188,7 +2293,7 @@ def composer_suggestion_text(ansi_screen: str) -> str:
     plain = ["".join(ch for ch, _ in row).replace(" ", " ").strip() for row in rows]
     for index in range(len(rows) - 2, 0, -1):
         if not plain[index].startswith("❯") or not (
-                COMPOSER_TOP_RULE_RE.match(plain[index - 1]) and CHOICE_RULE_RE.match(plain[index + 1])):
+                composer_top_border(plain, index - 1) and CHOICE_RULE_RE.match(plain[index + 1])):
             continue
         row = rows[index]
         cells = row[next(i for i, (ch, _) in enumerate(row) if ch == "❯") + 1:]
@@ -2213,7 +2318,7 @@ def send_now_screen_ready(screen: str) -> bool:
     # put a Tip below the spinner, with indented continuations on narrow panes.
     lines = strip_ansi_control(screen).splitlines()
     for idx in range(len(lines) - 2, -1, -1):
-        if (COMPOSER_TOP_RULE_RE.match(lines[idx])
+        if (composer_top_border(lines, idx)
                 and lines[idx + 1].lstrip().startswith(CHOICE_SELECTED_MARK)):
             status = [line for line in lines[max(0, idx - 10):idx] if line.strip()]
             for hint_idx in range(len(status) - 2, -1, -1):
@@ -3252,12 +3357,31 @@ def synthetic_limit_reset_kst(record: dict[str, Any]) -> str:
     return f"{hint} KST" if hint else ""
 
 
+def synthetic_record_is_limit(record: dict[str, Any], line: str) -> bool:
+    """True only for a usage/model limit record, not for other synthetic API errors."""
+    if record.get("error") == "rate_limit":
+        return True
+    params = record.get("apiErrorParams")
+    if isinstance(params, dict) and isinstance(params.get("rate_limit_info"), dict):
+        return True
+    if isinstance(record.get("rate_limit_info"), dict):
+        return True
+    return bool(USAGE_LIMIT_RE.search(line or ""))
+
+
 def format_synthetic_limit_notice(record: dict[str, Any]) -> str:
     """One phone notice: original line, Korean guidance, KST reset when present."""
     message = record.get("message") if isinstance(record.get("message"), dict) else {}
     line = " ".join(content_text(message.get("content")).split())
     if len(line) > 300:
         line = line[:300].rstrip()
+    if not synthetic_record_is_limit(record, line):
+        guidance = (
+            SYNTHETIC_ACCOUNT_TURN_NOTICE
+            if record.get("apiError") == "stored_login_refused"
+            else SYNTHETIC_ERROR_TURN_NOTICE
+        )
+        return "\n".join(part for part in (line, guidance) if part)
     parts = [part for part in (line, SYNTHETIC_LIMIT_TURN_NOTICE) if part]
     reset = synthetic_limit_reset_kst(record)
     if reset:
@@ -3354,14 +3478,57 @@ def final_answer_rate_limit_line() -> str:
     return "⚠️ " + " / ".join(parts) if parts else ""
 
 
-def final_answer_with_rate_limit_line(text: str, budget: int) -> str:
-    """최종 답 끝에 한도 줄을 붙인다. 붙여서 budget(UTF-16 단위)을 넘으면 원문 그대로 둔다."""
+# T-261221-011: 같은 끝 줄에 이 세션의 현재 컨텍스트 %도 싣는다(한도와 달리 기준 없이 늘 싣는다).
+#   상태줄이 세션마다 남기는 ~/.local/state/claude-telegram-bridge/context-window/<session_id>.json 만 읽는다.
+#   다른 세션 파일·세션 id 불명·30분 넘게 낡은 값·깨진 파일이면 컨텍스트 칸을 뺀다.
+FINAL_CONTEXT_LINE_MAX_AGE_SEC = 1800.0
+FINAL_CONTEXT_SESSION_RE = re.compile(r"[A-Za-z0-9_-]{8,128}")
+
+
+def final_answer_context_window_dir() -> Path:
+    return Path(os.environ.get("CLB_CONTEXT_WINDOW_DIR", "~/.local/state/claude-telegram-bridge/context-window")).expanduser()
+
+
+def final_answer_context_part(session_id: str) -> str:
+    if not isinstance(session_id, str) or not FINAL_CONTEXT_SESSION_RE.fullmatch(session_id):
+        return ""
+    try:
+        data = json.loads((final_answer_context_window_dir() / f"{session_id}.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return ""
+    if not isinstance(data, dict) or data.get("session_id") != session_id:
+        return ""
+    try:
+        stamp = float(data.get("cached_at"))
+    except (TypeError, ValueError):
+        return ""
+    if time.time() - stamp > FINAL_CONTEXT_LINE_MAX_AGE_SEC:
+        return ""
+    raw = data.get("used_percentage")
+    if isinstance(raw, bool):
+        return ""
+    try:
+        pct = float(raw)
+    except (TypeError, ValueError):
+        return ""
+    if not 0 <= pct <= 100:
+        return ""
+    return "컨텍스트 " + f"{pct:.1f}".rstrip("0").rstrip(".") + "%"
+
+
+def final_answer_with_rate_limit_line(text: str, budget: int, session_id: str = "") -> str:
+    """최종 답 끝에 한도·컨텍스트 줄을 붙인다. 붙여서 budget(UTF-16 단위)을 넘으면 원문 그대로 둔다."""
     if not (text or "").strip():
         return text
     try:
         line = final_answer_rate_limit_line()
     except Exception:  # noqa: BLE001
-        return text
+        line = ""
+    try:
+        context = final_answer_context_part(session_id)
+    except Exception:  # noqa: BLE001
+        context = ""
+    line = f"{line} / {context}" if line and context else (line or context)
     if not line:
         return text
     candidate = f"{text.rstrip()}\n\n{line}"
@@ -3942,6 +4109,9 @@ CHOICE_RULE_RE = re.compile(r"^[─▔]{8,}\s*$")
 # 윗 테두리 안에 그린다. 아래 테두리는 그대로 가로줄만이다. 11/15 작업 노드 실측: 이름 붙은 대화로
 # 다시 연 뒤 입력줄을 못 알아봐 쉬는 중이 D200 「확인 필요」로 떴다(T-261115-020).
 COMPOSER_TOP_RULE_RE = re.compile(r"^(?:[─▔]{8,}|─{8,} [^─▔]+? ─+)\s*$")
+# 제목이 창 폭에 걸려 앞 가로줄이 8칸보다 적거나 없다. 끝은 말줄임표, 빈칸, 가로줄 1칸 이상.
+# 이 정규식은 풀지 않는다. 잘린 제목은 composer_top_border 가 다음 줄·아래 선과 같이 본다.
+TRUNCATED_TITLE_TOP_RE = re.compile(r"… ─+\s*$")
 CHOICE_MAX_OPTIONS = 9
 CHOICE_TITLE_MAX = 120
 
@@ -3976,6 +4146,39 @@ CONFIRM_SCREENS = (
 )
 
 
+def composer_top_border(lines, index: int) -> bool:
+    """입력칸 윗선이면 True (T-261217-059).
+
+    보통 윗선은 COMPOSER_TOP_RULE_RE 다. 제목이 창 폭만큼 길면 앞 가로줄이 8칸보다
+    적거나 없고, 그 줄은 「… ─」로 끝난다. 그 꼴은 다음 줄이 ❯ 로 시작하고 입력칸
+    아래에 가로줄만 있는 줄이 있을 때만 윗선이다. 하나라도 아니면 윗선이 아니다.
+    T-261217-068: 제목이 폭에 딱 들어가면 「…」 없이 앞 가로줄이 0~7칸만 남는다(macOS 노드 격리 2.1.350 실측).
+    그 꼴은 아래 선과 폭이 같을 때만 윗선이다 — 실측 화면은 늘 같고, 답변 글은 폭이 다르다.
+    """
+    if index < 0 or index >= len(lines):
+        return False
+    if COMPOSER_TOP_RULE_RE.match(lines[index].strip()):
+        return True
+    body = lines[index].strip()
+    lead = 0
+    for ch in body:
+        if ch in "─▔":
+            lead += 1
+        else:
+            break
+    if lead >= 8 or not body.rstrip("─").endswith(" ") or not body.endswith("─"):
+        return False
+    if index + 1 >= len(lines) or not lines[index + 1].lstrip().startswith(CHOICE_SELECTED_MARK):
+        return False
+    # 여러 줄 입력칸의 아래 선은 send_now_composer_has_draft 와 같이 프롬프트 다음 줄부터 찾는다.
+    bottom = next((lines[j].strip() for j in range(index + 2, len(lines)) if CHOICE_RULE_RE.match(lines[j].strip())), None)
+    if bottom is None:
+        return False
+    # 앞 가로줄이 없으면 빈칸으로 시작한다. 빈칸을 뗀 줄을 주는 호출자가 있어 그 한 칸을 더해 잰다.
+    width = sum(ansi_char_cells(ch) for ch in body) + (0 if lead else 1)
+    return bool(TRUNCATED_TITLE_TOP_RE.search(body)) or width == len(bottom)
+
+
 def pane_composer_visible(lines) -> bool:
     """대화 입력줄이 보이면 REPL 은 입력을 받는 중 = 막는 선택지가 없다.
 
@@ -3984,7 +4187,7 @@ def pane_composer_visible(lines) -> bool:
     뜨면 입력줄이 통째로 사라지고, 유휴 화면에는 가로줄-❯-가로줄 3줄이 남는다.
     """
     for idx in range(len(lines) - 1, -1, -1):
-        if not COMPOSER_TOP_RULE_RE.match(lines[idx]):
+        if not composer_top_border(lines, idx):
             continue
         nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
         stripped = nxt.lstrip()
@@ -5295,6 +5498,9 @@ ASKQ_CLIPPED_HINT_RE = re.compile(r"^Enter to select\s*·\s*↑/↓ to navigate\
 ASKQ_FULL_HINT_RE = re.compile(r"^Enter to select\s*·\s*↑/↓ to navigate\s*·\s*(?:ctrl\+g to edit in Vim\s*·\s*)?Esc to cancel$")
 # T-261125-043: Claude Code 2.1.331 은 질문 윗부분이 화면 밖으로 밀리면 힌트 바로 위에 「↑ 7 more lines」를 그린다.
 ASKQ_SCROLL_MARK_RE = re.compile(r"^[↑↓] \d+ more lines?$")
+# T-261215-080: 2.1.347 은 보기 설명이 길어 질문 창이 창보다 크면 보기 줄을 모두 아래로 밀고 힌트 위에
+#   「↑ 13 more lines · +2 more options」만 남긴다(12/15 07:45 제어 노드 승인 카드 — 52×18·80×24 격리 재현).
+ASKQ_OVERFLOW_MARK_RE = re.compile(r"^[↑↓] \d+ more lines? · \+\d+ more options?$")
 # T-261027-007: 보기에 preview 가 있으면 터미널이 오른쪽에 본문 상자를 그리고 끝줄에 「n to add notes」를 더한다.
 ASKQ_PREVIEW_HINT_RE = re.compile(r"^Enter to select\s*·\s*↑/↓ to navigate\s*·\s*n to add notes\s*·\s*Esc to cancel$")
 # T-261108-016: 질문 여러 개(탭+Submit) 화면의 힌트. macOS 노드 55열 창은 이 줄을 「… Esc to」/「cancel」로 접는다
@@ -5353,6 +5559,9 @@ ASKQ_V341_RULE_RE = re.compile(r"^─{8,}\s*$")
 # 여러 개 고르기의 번호 없는 「Submit」(질문 하나)·「Next」(질문 여러 개) 줄. 커서가 오면 앞에 ❯ 가 붙는다.
 ASKQ_V341_STEP_RE = re.compile(r"^\s*(❯\s+)?(Submit|Next)$")
 ASKQ_LEGACY_RULE = "─" * 40
+# T-261217-068: 이름 붙은 대화는 질문 창 맨 아래에 「──── 제목 ─」 줄을 그린다. 제목이 창 폭만큼 길면 앞 가로줄 없이
+#   「 제목… ─」만 남는다(12/17 제어 노드 101칸, macOS 노드 격리 2.1.350 실측 101·55·52칸).
+ASKQ_TITLE_ROW_RE = re.compile(r"^─* \S.* ─+\s*$")
 
 
 def askq_v341_hint(lines):
@@ -5369,6 +5578,21 @@ def askq_v341_hint(lines):
     return None
 
 
+def askq_drop_title_row(lines):
+    """질문 창 힌트 아래의 대화 제목 한 줄을 걷어 낸 줄들. 걷은 끝이 힌트인지는 부르는 쪽이 본다 (T-261217-068).
+
+    12/17 09:28 제어 노드: 이 줄 때문에 힌트를 못 찾아 승인 카드가 폰에 안 가고 사용자 글이 질문 뒤에 묶였다.
+    제출 확인 화면은 힌트와 제목 줄 사이에 빈 줄이 남는다(실측). 입력칸이 보이는 화면은 끝 줄이 제목 줄이 아니라 안 걸린다.
+    scripts/tmux-repl-busy.sh detect_question_screen() 에 같은 규칙이 있다 — 한쪽을 고치면 다른 쪽도 고친다.
+    """
+    if not lines or not ASKQ_TITLE_ROW_RE.match(lines[-1]):
+        return lines
+    rows = lines[:-1]
+    while rows and not rows[-1].strip():
+        rows = rows[:-1]
+    return rows
+
+
 def askq_legacy_screen(screen: str) -> str:
     """2.1.341 질문 창을 옛(2.1.289~2.1.331) 모양으로 옮겨 적는다. 새 질문 창이 아니면 받은 화면 그대로 (T-261211-116).
 
@@ -5381,6 +5605,7 @@ def askq_legacy_screen(screen: str) -> str:
     lines = [line.rstrip() for line in text.splitlines()]
     while lines and not lines[-1].strip():
         lines.pop()
+    lines = askq_drop_title_row(lines)
     found = askq_v341_hint(lines)
     if not found:
         return screen
@@ -5638,7 +5863,28 @@ def askq_tabs_screen_clipped(screen: str) -> bool:
 
 def askq_screen_needs_tall_read(screen: str) -> bool:
     """창을 잠깐 늘려 다시 읽어야 하는 질문 화면인가 — 머리표가 밀린 여러 개 고르기·preview·질문 여러 개 화면."""
-    return askq_multi_screen_clipped(screen) or askq_preview_screen_clipped(screen) or askq_tabs_screen_clipped(screen)
+    return (askq_multi_screen_clipped(screen) or askq_preview_screen_clipped(screen) or askq_tabs_screen_clipped(screen)
+            or askq_options_overflow_screen(screen))
+
+
+def askq_options_overflow_screen(screen: str) -> bool:
+    """2.1.341+ 질문 창인데 보기 줄이 화면 아래로 밀려 힌트 바로 위에 「… · +N more options」만 남은 화면인가 (T-261215-080).
+
+    12/15 07:45 제어 노드: 보기 설명이 긴(915자·줄바꿈 24개) 단일 질문이 창보다 커서 보기 줄이 하나도 안 보였다.
+    머리줄·질문·보기가 없는 화면이라 해석기도 원본 대조도 못 읽었고, 폰에는 「질문을 못 읽었다」 안내만 갔다.
+    여러 개 고르기·preview 처럼 창을 잠깐 늘려 다시 읽는다 — 늘려도 못 읽으면 종전 화면 그대로다.
+    """
+    lines = [line.rstrip() for line in strip_ansi_control(screen or "").splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    lines = askq_drop_title_row(lines)
+    found = askq_v341_hint(lines)
+    if not found:
+        return False
+    body = lines[:-found[0]]
+    while body and not body[-1].strip():
+        body.pop()
+    return bool(body) and bool(ASKQ_OVERFLOW_MARK_RE.fullmatch(body[-1].strip()))
 
 
 def askq_screen_key(screen: str) -> str:
@@ -7729,7 +7975,11 @@ def screen_has_question_wait(screen: str) -> bool:
     클래식 화면의 키 큰 창은 /clear 뒤 질문 아래가 빈 줄로 차므로, 아래쪽 빈 줄을 먼저
     걷어 낸 뒤 하단 영역을 자른다(리뷰 #3 — parse_ask_question 과 같은 순서).
     T-261211-116: 2.1.341 새 질문 창은 「Chat about this」 줄이 없다 — 옛 모양으로 옮겨 적은 뒤 본다.
+    T-261215-080: 보기 줄이 모두 화면 아래로 밀린 질문 창(「↑ N more lines · +N more options」)은 옮겨 적을
+      보기 줄이 없다 — 그 표시가 힌트 바로 위에 있으면 질문 대기다. 놓치면 주입의 Enter 가 1번 보기를 고른다.
     """
+    if askq_options_overflow_screen(screen):
+        return True
     rows = strip_ansi_control(askq_legacy_screen(screen or "")).splitlines()
     while rows and not rows[-1].strip():
         rows.pop()
@@ -8490,9 +8740,9 @@ class HandoffCardOrigin:
     user_uuid: str
 
 
-# Telegram fetches the first link of a message to build a preview, even if nobody taps it. A hidden
-# instruction could make the AI put a secret into such a link, so link previews stay off. Only these
-# two methods accept the option; captions of photos and files have no link preview.
+# T-261224-015: 글 속 주소를 텔레그램 서버가 미리보기로 열지 않게 한다. 숨은 글에 속은 AI 가 비밀을 넣은
+#   주소를 답에 적으면, 아무도 누르지 않아도 그 비밀이 새어 나간다. 이 칸은 아래 두 메서드만 받는다
+#   (사진·파일 설명에는 미리보기가 없다). 보관함·버스·원장의 값은 그대로 두고 나가기 직전에만 붙인다.
 LINK_PREVIEW_METHODS = frozenset({"sendMessage", "editMessageText"})
 
 
@@ -9227,12 +9477,6 @@ class TelegramClient:
                 self.last_send_error = describe_telegram_failure(payload)
                 return payload
             cutover_payload = mesh_cutover_call(method, params)
-            if cutover_payload is not None and send_circuit_breaker is not None:
-                outcome = send_circuit_breaker.record(
-                    MESH_CUTOVER_CIRCUIT_AXIS, bool(cutover_payload.get("ok"))
-                )
-                if outcome["just_tripped"]:
-                    self._notify_circuit_open(MESH_CUTOVER_CIRCUIT_AXIS, outcome["consecutive_failures"])
         if cutover_payload is not None:
             return cutover_payload
         data = urllib.parse.urlencode(without_link_preview(method, params)).encode()
@@ -9938,6 +10182,55 @@ def session_rotation_start_offset(
     return size
 
 
+def continued_in_live_start_offset(
+    path: Path,
+    size: int,
+    cutoff: float | None,
+    nonce: str = "",
+) -> int:
+    """Live continued-in follow: first record at/after the handoff timestamp.
+
+    Missing cutoff → EOF (fail-safe, do not rewind). No such record yet → EOF.
+    An in-progress nonce user before that start is kept so the later answer can match.
+    """
+    if size <= 0:
+        return 0
+    if cutoff is None:
+        return size
+    start = size
+    nonce_offset: int | None = None
+    try:
+        with path.open("rb") as handle:
+            for _ in range(200000):
+                offset = handle.tell()
+                if offset >= size:
+                    break
+                raw = handle.readline()
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):
+                    break
+                if nonce and nonce_offset is None:
+                    try:
+                        parsed = json.loads(raw.decode("utf-8", "replace"))
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict) and record_contains_nonce(parsed) == nonce:
+                        nonce_offset = offset
+                stamp = _record_timestamp_epoch(raw)
+                if stamp is None:
+                    continue
+                if stamp < cutoff:
+                    continue
+                start = offset
+                break
+    except OSError:
+        return size
+    if nonce_offset is not None and nonce_offset < start:
+        return nonce_offset
+    return start
+
+
 @dataclass(frozen=True)
 class Config:
     node: str
@@ -10558,6 +10851,7 @@ class ClaudeSessionBinding:
     pane_pid: int
     transport: str = "tmux"
     generation: str = ""
+    status_pid: int | None = None  # bg writer, if different from the pane TUI
 
 
 def binding_public_payload(binding: ClaudeSessionBinding) -> dict[str, Any]:
@@ -11187,7 +11481,53 @@ class TmuxClaudeTransport:
         time.sleep(0.1)
         return True
 
-    def _send_submit_key_unlocked(self, submit_key: str = "Enter") -> None:
+    def _composer_screen_unlocked(self) -> str:
+        """지금 보이는 화면(색 있는 채). 못 읽으면 "". 위로 지나간 옛 입력칸을 안 보려고 기록은 한 줄만 붙는다."""
+        try:
+            return self.capture_pane(1, ansi=True)
+        except Exception as exc:  # noqa: BLE001
+            log("INJECT", f"submit screen capture failed: {type(exc).__name__}")
+            return ""
+
+    def _require_composer_unlocked(self) -> None:
+        """붙여 넣기 앞: 입력칸이 보여야 한다. 1초 안에 안 보이면 SubmitBlocked (T-261224-119).
+
+        질문 창 위에 붙인 글은 「직접 입력」 칸에 들어가고, 뒤따르는 Enter 가 그 글을 답으로 낸다(2.1.358 실측).
+        """
+        if not submit_screen_guard_enabled():
+            return
+        for attempt in range(10):
+            if attempt:
+                time.sleep(0.1)
+            if composer_box_text(self._composer_screen_unlocked()) is not None:
+                return
+        raise SubmitBlocked("composer not visible", pasted=False)
+
+    def _wait_prompt_staged_unlocked(self, prompt: str) -> bool:
+        """첫 제출키 앞: 붙인 글이 입력칸에 보일 때까지 3초 안에서 기다린다. 안 보이면 SubmitBlocked.
+
+        돌려주는 값 = 입력칸이 비기를 기다리는 질문·허가 창이 있는가(COMPOSER_HOLDS_DIALOG_RE).
+        오래 쉰 세션은 붙인 글이 1~2초 늦게 뜬다(T-261030-033) — 그래서 한 번만 보고 끝내지 않는다.
+        """
+        screen, box = "", None
+        for attempt in range(30):
+            if attempt:
+                time.sleep(0.1)
+            screen = self._composer_screen_unlocked()
+            box = composer_box_text(screen)
+            if composer_box_holds_prompt(box, prompt):
+                return bool(COMPOSER_HOLDS_DIALOG_RE.search(screen))
+            if box is None and (screen_has_question_wait(screen) or screen_has_approval_wait(strip_ansi_control(screen))):
+                raise SubmitBlocked("dialog over composer", pasted=True)
+            if box is None and composer_overflow_holds_prompt(screen, prompt):
+                return bool(COMPOSER_HOLDS_DIALOG_RE.search(screen))
+        if box and not (screen_has_question_wait(screen) or screen_has_approval_wait(strip_ansi_control(screen))):
+            # 넣기 직전에 입력칸을 비웠으니 이 글은 우리 글이고 화면 글자만 다르게 그려졌다. 창은 없다 — 한 번만 친다.
+            log("INJECT", f"staged prompt drawn differently len={len(box)}; single submit")
+            return False
+        raise SubmitBlocked("prompt not visible in composer", pasted=True)
+
+    def _send_submit_key_unlocked(self, submit_key: str, prompt: str) -> None:
         # ⚠️ 제거 금지 (DO NOT REMOVE) — T-260728-148 submit-reliability.
         #   정착 대기 후 제출키 반복. 노드간 directive 경로(내부 `*-directive.sh`)가
         #   2026-06-08 "단일 Enter 묵음 submit-fail" 사고 뒤 검증한 조합의 이식이다.
@@ -11197,28 +11537,40 @@ class TmuxClaudeTransport:
         #   ("Repeated Enter can leave text sitting in the composer"), Tab 반복은 제출이
         #   아니라 UI 포커스 이동이라 뜻이 달라진다. 키마다 반복이 안전하다고 가정하지 않는다.
         #
-        # ★안전 근거를 실측 이상으로 팔지 않는다: Enter 반복이 무해한 이유는 "첫 Enter 로
-        #   composer 가 비고 이후 Enter 는 빈 composer 에서 no-op" 이며, 그 근거는 directive
-        #   경로가 같은 Claude Code REPL 들에 이 시퀀스를 상시 쏘며 함대가 돌아온 운영
-        #   실적이다 — 형식 증명이 아니다. 특히 generating 중 큐잉 제출키가 Enter 가 맞는지는
-        #   busy_submit_key() 주석이 적어둔 대로 여전히 미검증 축이고, 문제가 나면
-        #   CLB_SUBMIT_KEY_REPEAT=1 로 즉시 종전 동작으로 되돌릴 수 있게 열어 뒀다.
+        # ★T-261224-119 로 바꾼 것: 되풀이의 뜻(먹히지 않은 Enter 를 다시 친다)은 그대로 두고, 화면을 보지
+        #   않고 5번 치던 것을 「우리 글이 입력칸에 남아 있는 것이 보일 때만」 치도록 좁혔다. 전에는 "첫 Enter 로
+        #   composer 가 비면 나머지는 빈 composer 에서 no-op" 이라고 적어 뒀는데 틀렸다 — 그 1.2초 사이에 질문·허가
+        #   창이 뜨면 남은 Enter 가 첫 보기를 골랐다(2.1.358 실측: 「touch 를 실행해 줘」 3번 가운데 3번이
+        #   0.2~0.3초 만에 저절로 허락, 45일 기록에서 저절로 답해진 카드 6건). 창을 알아보는 것이 아니라 우리 글이
+        #   보이는 것을 조건으로 삼는다 — 모르는 모양의 창에도 Enter 가 떨어지지 않는다.
+        #   CLB_SUBMIT_KEY_REPEAT=1 이면 되풀이하지 않는다.
         target = self.resolve_pane_target()
         repeat = submit_key_repeat() if submit_key == "Enter" else 1
-        interval = submit_key_interval_seconds()
-        for index in range(repeat):
-            if index:
-                time.sleep(interval)
+        dialog_waiting = self._wait_prompt_staged_unlocked(prompt) if submit_screen_guard_enabled() else False
+        self.tmux("send-keys", "-t", target, submit_key)
+        for _ in range(repeat - 1):
+            # 창이 입력칸이 비기를 기다리는 중이면, 늦게 처리된 첫 Enter 뒤에 창이 바로 초점을 받는다. 그때
+            # 두 번째 Enter 가 줄 서 있으면 첫 보기를 고른다 — 첫 Enter 가 정말 먹혔는지 더 오래 본 뒤 친다.
+            time.sleep(max(1.5, submit_key_interval_seconds()) if dialog_waiting else submit_key_interval_seconds())
+            screen = self._composer_screen_unlocked()
+            if not screen.strip():
+                continue  # 화면을 못 읽었다 — 치지 않고 다음 차례에 다시 본다
+            if not composer_box_holds_prompt(composer_box_text(screen), prompt):
+                return
+            dialog_waiting = bool(COMPOSER_HOLDS_DIALOG_RE.search(screen))
+            log("INJECT", "prompt still in composer; submit key again")
             self.tmux("send-keys", "-t", target, submit_key)
 
     def _paste_prompt_unlocked(self, prompt: str, submit_key: str = "Enter") -> None:
+        if prompt.strip():
+            self._require_composer_unlocked()
         if not self._stage_prompt_unlocked(prompt):
             return
         # paste 가 TUI 에 삼켜지기 전에 제출키가 도착하면 그 키는 묵음으로 먹힌다.
         # 정착 대기는 제출 경로에만 둔다 — stage_prompt(제출 없이 붙여넣기만) 경로에
         # 대기를 얹으면 이 결함과 무관한 흐름까지 느려진다(원칙 9 국소).
         time.sleep(submit_settle_seconds())
-        self._send_submit_key_unlocked(submit_key)
+        self._send_submit_key_unlocked(submit_key, prompt)
         # T-261213-060: Enter 뒤 user 기록이 대화 기록에 써지기까지 틈이 있다. 같은 본 창에 넣는
         # 다른 입구(슬랙)가 그 틈에 이 턴을 지우지 않게 잠금 안에서 막 넣은 표시를 남긴다.
         if session_turn_state is not None:
@@ -11238,6 +11590,15 @@ class TmuxClaudeTransport:
     def submit_prompt(self, submit_key: str = "Enter") -> None:
         with self.composer_lock():
             self._submit_prompt_unlocked(submit_key)
+
+    def resubmit_prompt(self, prompts: Sequence[str], submit_key: str = "Enter") -> bool:
+        """입력칸에 남은 우리 글을 다시 낸다. 잠금을 기다린 사이 글이 들어갔거나 창이 떴으면 치지 않고 False (T-261224-119)."""
+        with self.composer_lock():
+            box = composer_box_text(self._composer_screen_unlocked())
+            if not any(composer_box_holds_prompt(box, prompt) for prompt in prompts):
+                return False
+            self._submit_prompt_unlocked(submit_key)
+            return True
 
     def paste_prompt(self, prompt: str, submit_key: str = "Enter") -> None:
         with self.composer_lock():
@@ -11607,10 +11968,16 @@ def claude_project_slug(path: Path) -> str:
 
 
 class SessionBinder:
+    CONTINUED_IN_TAIL_BYTES = 16 * 1024
+    CONTINUED_IN_MAX_HOPS = 5
+
     def __init__(self, config: Config, repl: ClaudeRepl) -> None:
         self.config = config
         self.repl = repl
         self.resolution_source = ""
+        self._continued_in_notes: set[str] = set()
+        self.continued_in_cutoff: float | None = None
+        self.continued_in_target_session = ""
         # T-260705-05: busy 고착 유령 transcript 격리 (path str → quarantined_at).
         # 사이드카 스코어링이 mtime 최신 우선이라, 격리 없이 재해석하면 유령이
         # 매번 다시 이긴다. TTL 만료로 자연 복권 (in-memory, 재시작 시 초기화).
@@ -11684,33 +12051,114 @@ class SessionBinder:
 
     def resolve(self) -> ClaudeSessionBinding:
         pane_pid = self.repl.pane_pid()
+        # Select the pane's original transcript first. Its bg successors are
+        # written outside the pane's process tree and must not enter FD scoring.
         sidecar_matches = self._resolve_from_sidecar(pane_pid)
         if len(sidecar_matches) == 1:
-            return sidecar_matches[0]
+            return self._follow_continued_in(sidecar_matches[0])
         if len(sidecar_matches) > 1:
             raise RuntimeError("ambiguous Claude SessionStart sidecar entries")
 
         fallback = self._resolve_from_proc_fds(pane_pid)
         if len(fallback) == 1:
             self._record_sidecar(fallback[0], "proc-fd-fallback")
-            return fallback[0]
+            return self._follow_continued_in(fallback[0])
         if not fallback:
             tty_fallback = self._resolve_from_pane_tty_fds(pane_pid)
             if len(tty_fallback) == 1:
                 self._record_sidecar(tty_fallback[0], "pane-tty-fallback")
-                return tty_fallback[0]
+                return self._follow_continued_in(tty_fallback[0])
             if len(tty_fallback) > 1:
                 raise RuntimeError("ambiguous transcript fallback for tmux pane tty; refusing latest-jsonl guess")
             latest_fallback = self._resolve_from_latest_project_transcript(pane_pid)
             if len(latest_fallback) == 1:
                 self._record_sidecar(latest_fallback[0], "latest-project-jsonl-fallback")
-                return latest_fallback[0]
+                return self._follow_continued_in(latest_fallback[0])
             if len(latest_fallback) > 1:
                 raise RuntimeError("ambiguous recent project transcript fallback for tmux pane; refusing latest-jsonl guess")
             raise RuntimeError(
                 "no SessionStart sidecar entry for tmux pane; proc-fd, pane-tty, and latest-project-jsonl fallback found none"
             )
         raise RuntimeError("ambiguous transcript fallback for tmux pane; refusing latest-jsonl guess")
+
+    def _continued_in_record(self, transcript: Path) -> dict[str, Any] | None:
+        try:
+            with transcript.open("rb") as handle:
+                size = handle.seek(0, os.SEEK_END)
+                start = max(0, size - self.CONTINUED_IN_TAIL_BYTES)
+                handle.seek(start)
+                data = handle.read(self.CONTINUED_IN_TAIL_BYTES)
+        except OSError:
+            return None
+        if start:
+            data = data.partition(b"\n")[2]  # discard a possibly truncated first row
+        for line in reversed(data.split(b"\n")):
+            # Most transcripts have no marker. Don't parse message bodies on every poll.
+            if b'"continued-in"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get("type") == "continued-in":
+                return record
+        return None
+
+    @staticmethod
+    def _live_background_pids(sessions: Path, session_id: str) -> list[int]:
+        pids = []
+        for path in sessions.glob("*.json"):
+            data = read_claude_session_status(path)
+            if data.get("sessionId") != session_id or data.get("kind") not in ("bg", "background"):
+                continue
+            pid = data.get("pid")
+            if type(pid) is int and 0 < pid <= 2**31 - 1 and path.name == f"{pid}.json" and process_alive(pid):
+                pids.append(pid)
+        return pids
+
+    def _follow_continued_in(self, binding: ClaudeSessionBinding) -> ClaudeSessionBinding:
+        seen = {binding.session_id}
+        notes: list[str] = []
+        sessions = claude_sessions_dir()
+        while (record := self._continued_in_record(binding.transcript_path)) is not None:
+            old_id = binding.session_id
+            new_id = record.get("continuedInSessionId")
+            if not isinstance(new_id, str) or not ASKQ_SIDECAR_SESSION_RE.fullmatch(new_id):
+                reason = "invalid target session ID"
+            elif new_id in seen:
+                reason = "session cycle"
+            elif len(seen) > self.CONTINUED_IN_MAX_HOPS:
+                reason = "hop limit"
+            else:
+                # The pane anchors the first hop; only a verified bg writer may anchor the next.
+                # Claude's short bg job ID is the first eight characters of its session ID.
+                writer_pid = binding.status_pid or binding.pane_pid
+                owner = read_claude_session_status(sessions / f"{writer_pid}.json")
+                if owner.get("sessionId") != old_id or owner.get("parkedJobId") not in (new_id[:8], new_id):
+                    reason = "parked job does not match the source session and target"
+                else:
+                    bg_pids = self._live_background_pids(sessions, new_id)
+                    if len(bg_pids) != 1:
+                        reason = f"expected one live bg writer, found {len(bg_pids)}"
+                    else:
+                        sibling = binding.transcript_path.with_name(f"{new_id}.jsonl")
+                        target = sibling if sibling.is_file() else self._relocated_transcript(sibling, new_id)
+                        if target is not None and not self._is_quarantined(target):
+                            bg_pid = bg_pids[0]
+                            notes.append(f"continued-in followed {old_id[:8]} → {new_id[:8]} status_pid={bg_pid}")
+                            binding = ClaudeSessionBinding(target.resolve(), new_id, binding.pane_pid, status_pid=bg_pid)
+                            seen.add(new_id)
+                            self.continued_in_cutoff = record_timestamp_seconds(record)
+                            self.continued_in_target_session = new_id
+                            continue
+                        reason = "target transcript missing, ambiguous or quarantined"
+            notes.append(f"continued-in not followed: {reason} (source={old_id[:8]})")
+            break
+        for note in notes:
+            if note not in self._continued_in_notes:
+                log("SESSION", note)
+        self._continued_in_notes = set(notes)
+        return binding
 
     def _resolve_from_sidecar(self, pane_pid: int) -> list[ClaudeSessionBinding]:
         payload = read_json(self.config.session_sidecar_path) or {}
@@ -12795,7 +13243,7 @@ class Bridge:
     owner_sms_job = None
     owner_sms_skip_note = ""
     # T-261118-060: 라이브 브릿지는 __init__ 에서 켠다. __new__ 스텁은 꺼 둔다.
-    # 30분 문자 시험이 시계를 한 시간 넘긴 뒤에도 추가 실행이 없어야 해서다.
+    # 30분 문자 시험이 같은 기준의 전화까지 같이 돌지 않게 해서다.
     notify_call_stage = False
     question_tool = None
     question_receipts = ()
@@ -14406,6 +14854,7 @@ class Bridge:
 
     def load_state_for_identity(
         self, identity: SessionIdentity, rotated: bool = False, created_under_watch: bool = False,
+        followed_live: bool = False,
     ) -> None:
         state = read_json(self.config.state_path)
         pending = (state or {}).get("pending_flow_closures", [])
@@ -14474,10 +14923,27 @@ class Bridge:
                 else:
                     loaded_active = candidate
         self.active_turn = loaded_active
-        cursor = cursor_offset_for_state(state, identity)
+        cursor = None if followed_live else cursor_offset_for_state(state, identity)
         if cursor is not None:
             self.session_pos = cursor
+        elif followed_live:
+            # Copied pre-handoff history keeps the old timestamps. Start at the
+            # first record at/after this hop's continued-in time; missing time → EOF.
+            cutoff = None
+            binding = self.session_binding
+            binder = getattr(self, "binder", None)
+            if (
+                binder is not None
+                and binding is not None
+                and getattr(binder, "continued_in_target_session", "") == binding.session_id
+            ):
+                cutoff = getattr(binder, "continued_in_cutoff", None)
+            nonce = self.active_turn.nonce if self.active_turn else ""
+            self.session_pos = continued_in_live_start_offset(
+                identity.path, identity.size, cutoff, nonce,
+            )
         elif self.active_turn or not self.config.start_at_end:
+            # A proven bg handoff can already have a reply with no rewindable timestamp.
             self.session_pos = 0
         elif rotated:
             # T-260727-006: 프로세스가 살아 있는 채로 새 트랜스크립트에 갈아탄 경우 = 세션 회전.
@@ -14681,6 +15147,7 @@ class Bridge:
         # T-261019-025: 워크트리 진입·이탈은 같은 세션 기록을 다른 프로젝트 폴더로 옮길 뿐이다
         # (같은 sessionId·같은 inode). 세션 교체로 다루면 active_turn 이 있을 때 offset=0 재판독
         # (옛 메시지 재에코)이 나므로, 읽기 위치·진행 턴을 그대로 두고 경로만 바꾼다.
+        # A bg writer PID can also change without replacing the file or session.
         current = self.session_identity
         if (
             previous is not None and identity is not None and current is not None
@@ -14690,19 +15157,23 @@ class Bridge:
         ):
             self.session_binding = binding
             self.session_identity = identity
-            log(
-                "SESSION",
-                f"transcript moved {previous.transcript_path} → {binding.transcript_path} "
-                f"offset={self.session_pos} (T-261019-025)",
-            )
+            if binding.transcript_path != previous.transcript_path:
+                log(
+                    "SESSION",
+                    f"transcript moved {previous.transcript_path} → {binding.transcript_path} "
+                    f"offset={self.session_pos} (T-261019-025)",
+                )
             self.persist_state()
             self.write_egress_sidecar()
             return binding
         if self.session_binding != binding or (identity is not None and self.transcript_identity_changed(identity)):
             # A live rotation can come from a terminal /clear, outside the Telegram queue.
             # First binding after restart must never replay an old completion notice.
+            followed_live = (
+                previous is not None and binding.status_pid is not None and binding.session_id != previous.session_id
+            )
             if previous is not None and previous.transcript_path != binding.transcript_path:
-                self.terminal_clear_transition = {
+                self.terminal_clear_transition = None if followed_live else {
                     "previous": str(previous.transcript_path),
                     "transcript": str(binding.transcript_path),
                     "observed_at": time.time(),
@@ -14726,6 +15197,7 @@ class Bridge:
                     identity,
                     rotated=previous is not None or created_under_watch,
                     created_under_watch=created_under_watch,
+                    followed_live=followed_live,
                 )
                 log(
                     "SESSION",
@@ -15503,7 +15975,14 @@ class Bridge:
 
         queue_status = self.queue.status(active.queue_id)
         completed_by_queue = queue_status in DurableQueue.terminal
-        completed_by_outbox = bool(active.pending_outbox_key and self.outbox.contains(active.pending_outbox_key))
+        # T-261220-044: contains() 는 mark_sending() 직후에도 참이다. 발신 스레드가
+        # 네트워크를 기다리는 동안 telegram_loop 의 busy_state 가 이 값을 완료로 보고
+        # 턴을 닫으면, 뒤이은 실제 발신 실패는 active_turn 없이 send_retry_pending 만
+        # 남기고 재시작 뒤 재시도 대상이 사라진다(작업 노드 2026-12-20 08:26 실측).
+        # 착지 확인은 T-260814-007 과 같이 status == "sent" 만 본다.
+        completed_by_outbox = bool(
+            active.pending_outbox_key and self.outbox.status(active.pending_outbox_key) == "sent"
+        )
         if not completed_by_queue and not completed_by_outbox:
             return False
 
@@ -15846,31 +16325,32 @@ class Bridge:
     #   들어온 메시지 N건을 한 답변에 몰아 처리하고 idle 이 됐는데, 브릿지는 남은 N-1건을
     #   한 건씩 승격해 typing 을 켜고 busy_inject_promote_idle_timeout(60s, 첫 건은 transcript
     #   120s 침묵 가드로 120~177s)까지 기다렸다 — 메시지당 1~3분 유령 「입력중」, 유실 0.
-    #   판정 근거는 TUI 자신이 턴 끝에 쓰는 sessions/<pane_pid>.json(status=idle) 이다.
-    def session_idle_since(self) -> float | None:
-        """~/.claude/sessions/<pane_pid>.json 이 status=idle 이면 그 전환 시각(epoch s), 아니면 None.
-
-        statusUpdatedAt 은 ms epoch(Claude Code 2.1.x 실측)이지만 초 단위도 받는다. 파일이
-        없거나 못 읽거나 idle 이 아니면 None — 호출자는 None 을 「증거 없음」으로만 쓴다.
-        """
+    #   판정 근거는 바인딩된 세션이 턴 끝에 쓰는 sessions/<pid>.json(status=idle) 이다.
+    def _bound_session_status(self) -> dict[str, Any]:
         binding = self.session_binding
         if binding is None or not binding.session_id:
+            return {}
+        pid = binding.status_pid or binding.pane_pid
+        if pid <= 0:
+            return {}
+        data = read_claude_session_status(claude_sessions_dir() / f"{pid}.json")
+        # A PID can be reused or its session can rotate, even between polls.
+        if type(data.get("pid")) is not int or data["pid"] != pid or data.get("sessionId") != binding.session_id:
+            return {}
+        return data
+
+    def session_idle_since(self) -> float | None:
+        """Return when the matching writer's main turn ended (epoch seconds), or no evidence.
+
+        T-261223-080: with a background shell left running, Claude Code writes "shell" instead of
+        "idle" when the turn ends. While an answer, a foreground command or a compaction runs it
+        writes "busy", and "waiting" while a dialog is open (measured on 2.1.357). A background
+        agent also keeps "busy" after the answer, so "busy" never counts as ended.
+        """
+        data = self._bound_session_status()
+        if data.get("status") not in ("idle", "shell"):
             return None
-        pane_pid = binding.pane_pid
-        if pane_pid <= 0:
-            return None
-        path = claude_sessions_dir() / f"{pane_pid}.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(data, dict) or data.get("status") != "idle":
-            return None
-        # A PID can be reused or its session can rotate. Only the bound session
-        # can prove that these queued inputs finished; updatedAt also changes for
-        # metadata writes and is not evidence of an idle transition.
-        if data.get("pid") != pane_pid or data.get("sessionId") != binding.session_id:
-            return None
+        # updatedAt also changes for metadata writes; only statusUpdatedAt is evidence.
         raw = data.get("statusUpdatedAt")
         if isinstance(raw, bool):
             return None
@@ -15885,26 +16365,8 @@ class Bridge:
         return stamp
 
     def session_status_busy(self) -> bool:
-        """T-261110-030: 바인딩된 세션의 sessions/<pane_pid>.json 이 status=busy 면 True.
-
-        session_idle_since 의 짝이다 — TUI 가 턴을 도는 동안 스스로 쓰는 표시라, 화면
-        휴리스틱이 못 읽는 진행 구간(자동 압축 등)에서도 산 턴을 알아본다. 파일이 없거나
-        못 읽거나 pid·sessionId 가 바인딩과 다르면 False(=증거 없음)다.
-        """
-        binding = self.session_binding
-        if binding is None or not binding.session_id:
-            return False
-        pane_pid = binding.pane_pid
-        if pane_pid <= 0:
-            return False
-        path = claude_sessions_dir() / f"{pane_pid}.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        if not isinstance(data, dict) or data.get("status") != "busy":
-            return False
-        return data.get("pid") == pane_pid and data.get("sessionId") == binding.session_id
+        """T-261110-030: only the matching writer's busy status proves a running turn."""
+        return self._bound_session_status().get("status") == "busy"
 
     def busy_inject_consumed_by_finished_turn(self, item: QueueItem) -> str:
         """승격 직전 판정 — 앞 턴이 이 건을 이미 처리했다는 증거가 모두 있으면 사유 문자열, 아니면 ''.
@@ -16686,6 +17148,28 @@ class Bridge:
             self.write_egress_sidecar()
             self.note_native_queue_progress()  # T-260816-033
             log("JSONL", f"sidecar consumed seen {active.nonce}")
+        return True
+
+    def hold_active_turn_on_sidecar_consumed(self, active: ActiveTurn) -> bool:
+        """소비 증거가 있으면 실패·재시도 없이 기다린다. 대기 창은 증거를 처음 본 순간에만 새로 연다.
+
+        T-261215-113: 예전에는 시간 초과 때마다 injected_at 을 지금으로 되돌렸다. 그런데
+        sidecar_consumed_at 이 이미 있으면 mark_active_sidecar_consumed_seen() 은 늘 True 라
+        끝난 턴도 대기 창이 영영 다시 열렸다. busy_timeout(60초)과 승격 빠른 해제 문턱
+        (CLB_BUSY_INJECT_PROMOTE_IDLE_STALE_SECONDS 60초)이 같아서 release_stale 이 age≥60 을
+        끝내 못 봤다(작업 노드 2026-12-15 09:44~11:2x, 이미 답한 메시지가 다시 승격된 유령 입력중이
+        90분 넘게 안 풀림, 재시작도 상태 넘김으로 그대로). 옛 증거로는 창을 다시 열지 않고 돌아만
+        간다 — 재큐·재주입은 여전히 없고, 해제는 release_stale(세션 idle·기록 정지 가드) 몫이다.
+        세션이 아직 바쁘면 옛 동작대로 창을 연장한다 — native queue 분기는 이 확인이 세션 busy
+        확인보다 먼저 돌아서, 여기서 안 보면 롱턴 보호가 release_stale 가드 한 겹으로 줄어든다.
+        """
+        already_seen = active.sidecar_consumed_at > 0
+        if not self.mark_active_sidecar_consumed_seen(active):
+            return False
+        if not already_seen or self.session_occupied_excluding_active():
+            with self.lock:
+                if self.active_turn and self.active_turn.queue_id == active.queue_id:
+                    self.active_turn.injected_at = time.time()
         return True
 
     def mark_active_sidecar_body_user_seen(self, record: dict[str, Any]) -> bool:
@@ -20648,6 +21132,10 @@ class Bridge:
         # Escape 없는 clear 키로 정리해, 사용자가 이미 타이핑해 둔 입력에 우리 prompt 가
         # 이어붙어 오염되는 걸 막는다. 잔여가 있으면 방어적으로 한 번 더 비운다.
         # 호출부(try_busy_inject)가 composer_lock 을 잡고 있으므로 unlocked primitive 사용.
+        # T-261224-119: 창이 떠 있으면 지우기 키도 보내지 않는다 — 사람이 창에 치던 답을 지운다.
+        require_composer = getattr(self.repl, "_require_composer_unlocked", None)
+        if callable(require_composer):
+            require_composer()
         try:
             screen = self.repl.capture_pane(80)
         except Exception:  # noqa: BLE001
@@ -20675,7 +21163,7 @@ class Bridge:
         def other_door_turn_open() -> bool:
             # T-261213-060: 잠금 안 첫 지우기(Escape) 앞에서 본다. 슬랙·터미널이 연 턴(다른 입구의
             # 막 넣은 표시 15초, 끝나지 않은 대화 기록)이면 지우지 않는다. 세션 json 이 30초 넘게
-            # idle 이면 닫힌 턴이다. 자기(텔레그램) 표시는 세지 않는다. 판정 실패 = 종전처럼 넣는다.
+            # idle·shell 이면 닫힌 턴이다. 자기(텔레그램) 표시는 세지 않는다. 판정 실패 = 종전처럼 넣는다.
             if session_turn_state is None:
                 return False
             binding = getattr(self, "session_binding", None)
@@ -20775,6 +21263,38 @@ class Bridge:
             reason="idle_pre_paste_guard",
             allow_untracked_auto=allow_untracked_auto,
         )
+
+    def defer_blocked_submit(self, item: QueueItem, exc: Exception) -> bool:
+        """T-261224-119: 창이 떠 있어 제출키를 치지 않은 글을 줄 맨 앞에 되돌린다. 되돌렸으면 True.
+
+        창이 떠 있는 동안 busy_state 는 approval_wait 라 다시 넣지 않고, 닫힌 뒤 다음 순찰이 입력칸을 비우고
+        다시 넣는다. 오래 못 들어가면 check_queue_stuck_alert 가 사용자께 알린다. 붙여 넣었는데도 글이 안 보이는
+        일이 거듭되면(안 보이는 글자뿐인 글 등) False — 부르는 쪽의 종전 실패 길이 알린다.
+        """
+        if not isinstance(exc, SubmitBlocked):
+            return False
+        counts = self.__dict__.setdefault("submit_blocked_counts", {})
+        tries, pasted = counts.get(item.queue_id, (0, 0))
+        tries, pasted = tries + 1, pasted + int(exc.pasted)
+        counts.pop(item.queue_id, None)
+        if pasted >= SUBMIT_BLOCKED_PASTED_MAX:
+            return False
+        counts[item.queue_id] = (tries, pasted)
+        while len(counts) > 50:
+            counts.pop(next(iter(counts)))
+        with self.lock:
+            item.busy_injected = False
+            if self.active_turn and self.active_turn.queue_id == item.queue_id:
+                self.active_turn = None
+            if item.queue_id not in self.superseded_queue_ids and not any(
+                existing.queue_id == item.queue_id for existing in self.pending
+            ):
+                self.pending.insert(0, item)
+        self.persist_state()
+        self.write_egress_sidecar()
+        if tries == 1 or tries % 30 == 0:  # 순찰마다(2초) 다시 와도 로그를 채우지 않는다
+            log("INJECT", f"{exc}; back to queue={item.queue_id[:10]} update={item.update_id} tries={tries}")
+        return True
 
     def try_busy_inject(self) -> bool:
         # T-260707-36: generating 중 Escape 없는 native 큐잉 주입. 주입하면 True,
@@ -20883,6 +21403,11 @@ class Bridge:
                 ):
                     return True
         except Exception as exc:  # noqa: BLE001
+            if self.defer_blocked_submit(item, exc):
+                with self.lock:
+                    if not adopt and self.active_turn and self.active_turn.mid_turn_count > 0:
+                        self.active_turn.mid_turn_count -= 1  # 아직 안 들어갔다 — 다시 넣을 때 또 센다
+                return True
             log("INJECT", f"busy-inject failed: {exc}")
             with self.lock:
                 item.busy_injected = False  # 롤백 — 다음 사이클 재시도 허용
@@ -21170,6 +21695,8 @@ class Bridge:
                 if not self.paste_idle_item(item, prompt, allow_untracked_auto=True):
                     return
             except Exception as exc:  # noqa: BLE001
+                if self.defer_blocked_submit(item, exc):
+                    return
                 log("INJECT", f"slash failed: {exc}")
                 self.mark_directive_terminal(item, "failed", error=str(exc), slash_command=command_token)
                 self.persist_state()
@@ -21198,6 +21725,8 @@ class Bridge:
             if not self.paste_idle_item(item, prompt):
                 return
         except Exception as exc:  # noqa: BLE001
+            if self.defer_blocked_submit(item, exc):
+                return
             log("INJECT", f"failed: {exc}")
             with self.lock:
                 if self.active_turn and self.active_turn.queue_id == item.queue_id:
@@ -21243,9 +21772,19 @@ class Bridge:
             else:
                 log("INJECT", f"submit verify capture failed queue={active.queue_id[:10]}: {exc}")
             return ""
+        if not pane_composer_visible(strip_ansi_control(screen).splitlines()) and (
+                screen_has_question_wait(screen) or screen_has_approval_wait(screen)):
+            # T-261224-119: 창의 「❯ 1. Yes」는 입력칸 글이 아니다. 이것을 잔여로 읽어 창이 떠 있는 동안
+            #   「제출 실패」로 끝냈다. 잔여 없음으로 두면 아래 단계가 창이 닫힐 때까지 기다린다.
+            return ""
         return composer_residual_text(screen)
 
     def composer_residual_is_active_prompt(self, residual: str, item: QueueItem) -> bool:
+        return any(
+            composer_residual_matches_prompt(residual, candidate) for candidate in self.active_prompt_candidates(item)
+        )
+
+    def active_prompt_candidates(self, item: QueueItem) -> list[str]:
         # T-261019-027: sidecar 경로의 가시 프롬프트가 기본이고, sidecar 기록이 실패한
         # 턴은 envelope 전문이 paste 됐을 수 있어 두 후보를 모두 대조한다.
         candidates = [self.sidecar_visible_prompt(item)]
@@ -21253,7 +21792,7 @@ class Bridge:
             candidates.append(self.envelope_prompt(item))
         except Exception as exc:  # noqa: BLE001 — 후보 계산 실패는 매칭 실패로만 좁힌다
             log("INJECT", f"residual match candidate build failed queue={item.queue_id[:10]}: {exc}")
-        return any(composer_residual_matches_prompt(residual, candidate) for candidate in candidates)
+        return candidates
 
     def blocking_screen_excerpt_for_notice(self) -> str:
         try:
@@ -21310,8 +21849,12 @@ class Bridge:
             )
             return True
         submit_key = self.active_turn_submit_key(active)
+        resubmit = getattr(self.repl, "resubmit_prompt", None)
         try:
-            self.repl.submit_prompt(submit_key)
+            if not callable(resubmit):
+                self.repl.submit_prompt(submit_key)
+            elif not resubmit(self.active_prompt_candidates(item), submit_key):
+                return False  # 잠금을 기다린 사이 글이 들어갔거나 창이 떴다 — 치지 않는다 (T-261224-119)
         except Exception as exc:  # noqa: BLE001
             self.fail_active_submit_confirmation(active, item, f"submit retry failed: {exc}")
             return True
@@ -21454,10 +21997,7 @@ class Bridge:
                 # T-260718-020: attachment 타임아웃 판정 전에 소비 증거를 먼저 본다.
                 # (1) sidecar consumed = UserPromptSubmit 훅의 실소비 도장 — 배달 성사,
                 #     터미널 실패·재시도 금지.
-                if self.mark_active_sidecar_consumed_seen(active):
-                    with self.lock:
-                        if self.active_turn and self.active_turn.queue_id == active.queue_id:
-                            self.active_turn.injected_at = time.time()
+                if self.hold_active_turn_on_sidecar_consumed(active):
                     return
                 # (1-b) T-260816-033: 큐가 진행 중이면 우리 것은 순서를 기다리는 중이지
                 #     유실이 아니다. busy-inject 는 여러 건이 쌓이고 Claude 가 순서대로
@@ -21515,10 +22055,7 @@ class Bridge:
                     self.active_turn.injected_at = time.time()
             return
 
-        if self.mark_active_sidecar_consumed_seen(active):
-            with self.lock:
-                if self.active_turn and self.active_turn.queue_id == active.queue_id:
-                    self.active_turn.injected_at = time.time()
+        if self.hold_active_turn_on_sidecar_consumed(active):
             return
 
         item = QueueItem(
@@ -21566,6 +22103,8 @@ class Bridge:
             ):
                 return
         except Exception as exc:  # noqa: BLE001
+            if self.defer_blocked_submit(item, exc):
+                return
             log("INJECT", f"retry failed: {exc}")
             with self.lock:
                 self.active_turn = None
@@ -22385,7 +22924,9 @@ class Bridge:
         if not copy_payload_messages:
             header_units = len(f"{getattr(self.telegram, 'emoji', '')}\n".encode("utf-16-le")) // 2
             budget = min(4096, int(getattr(self.telegram, "chunk_size", 4096) or 4096)) - header_units
-            final_text = final_answer_with_rate_limit_line(delivered_answer, budget)
+            binding = self.session_binding
+            final_text = final_answer_with_rate_limit_line(
+                delivered_answer, budget, binding.session_id if binding else "")
         reply_to_message_id = active.message_id if active.message_id > 0 and active.source != "voice" else None
         reply_origin = {"_user_reply_to_message_id": reply_to_message_id} if reply_to_message_id else {}
         if self.handoff_matches_active(active) and self.ambient_flow_message_id:

@@ -25,6 +25,36 @@ INTERRUPTION_PREFIX = "[Request interrupted by user"
 # Local slash-command records (clb LOCAL_COMMAND_CONTENT_PREFIXES); copied, not imported.
 LOCAL_COMMAND_STDOUT_PREFIX = "<local-command-stdout>"  # local command ran, no model turn follows
 LOCAL_COMMAND_CAVEAT_PREFIX = "<local-command-caveat>"  # bookkeeping only
+# Built-ins that finish inside Claude Code and do not start a model turn (T-261221-068).
+# compact is absent on purpose: a summary turn follows it. Skill commands (/todo, /review)
+# are absent too: a model turn follows those.
+NO_MODEL_TURN_COMMANDS = frozenset({
+    "add-dir",
+    "clear",
+    "config",
+    "context",
+    "cost",
+    "doctor",
+    "exit",
+    "fast",
+    "help",
+    "hooks",
+    "ide",
+    "login",
+    "logout",
+    "mcp",
+    "memory",
+    "model",
+    "permissions",
+    "release-notes",
+    "resume",
+    "status",
+    "terminal-setup",
+    "theme",
+    "usage",
+    "vim",
+})
+_COMMAND_NAME_AT_START = re.compile(r"^<command-name>/([^<\s]+)</command-name>")
 
 
 def write_inject_marker(who: str, *, now: float, path: Path = INJECT_MARKER_PATH) -> None:
@@ -115,7 +145,8 @@ def _user_event(rec: dict) -> tuple[str, str] | None:
 
     None = not a main-thread user record. Otherwise (kind, text): kind is "tool_result"
     (tool output feeding the same turn), "ignore" (local-command caveat), "close"
-    (interruption / local command output, no model turn follows) or "prompt" (human prompt).
+    (interruption / local command output / built-in command with no model turn)
+    or "prompt" (human prompt, including a skill slash command).
     """
     if rec.get("isSidechain") or rec.get("isMeta") or rec.get("isCompactSummary"):
         return None
@@ -131,14 +162,41 @@ def _user_event(rec: dict) -> tuple[str, str] | None:
         return "ignore", text
     if text.startswith((INTERRUPTION_PREFIX, LOCAL_COMMAND_STDOUT_PREFIX)):
         return "close", text
+    command = _COMMAND_NAME_AT_START.match(text)
+    if command and command.group(1) in NO_MODEL_TURN_COMMANDS:
+        return "close", text
     return "prompt", text
+
+
+def _local_command_result_parent(rec: dict) -> str | None:
+    """uuid of the slash command whose local result this system record carries, else None.
+
+    Claude Code 2.1.35x writes a local command's result either as a user record or as this
+    system record, chained to the command record. It covers built-ins missing from
+    NO_MODEL_TURN_COMMANDS (T-261223-080).
+    """
+    if rec.get("type") != "system" or rec.get("subtype") != "local_command":
+        return None
+    content = rec.get("content")
+    if not isinstance(content, str) or not content.lstrip().startswith(LOCAL_COMMAND_STDOUT_PREFIX):
+        return None
+    parent = rec.get("parentUuid")
+    return parent if isinstance(parent, str) and parent else None
 
 
 def last_turn_open(records: list[dict]) -> bool:
     """True when the newest main-thread record leaves a turn unfinished."""
     open_ = False
+    command_uuid = None  # newest record, when it is a slash command still counted as a prompt
+    open_before_command = False
     for rec in records:
         if rec.get("isSidechain") or rec.get("isMeta") or rec.get("isCompactSummary"):
+            continue
+        result_parent = _local_command_result_parent(rec)
+        if result_parent is not None and result_parent == command_uuid:
+            # The command ran locally. A turn that was open before it is still open.
+            open_ = open_before_command
+            command_uuid = None
             continue
         message = rec.get("message")
         if not isinstance(message, dict):
@@ -148,8 +206,12 @@ def last_turn_open(records: list[dict]) -> bool:
             event = _user_event(rec)
             if event is None or event[0] == "ignore":
                 continue
+            is_command = event[0] == "prompt" and _COMMAND_NAME_AT_START.match(event[1])
+            command_uuid = rec.get("uuid") if is_command else None
+            open_before_command = open_
             open_ = event[0] != "close"
         elif kind == "assistant":
+            command_uuid = None
             if rec.get("isApiErrorMessage"):
                 open_ = False
             elif message.get("stop_reason") == "end_turn" and _text(message.get("content")).strip():
