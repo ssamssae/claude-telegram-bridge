@@ -4,6 +4,8 @@
 
 > **New: a unified edition.** [Unified Bridge](https://github.com/ssamssae/unified-bridge) connects Telegram, Slack and Discord to several AI tools in one program. This bridge keeps working as it is.
 
+> **Security update (0.14.29):** From 0.12.0 to 0.14.28, the bridge could approve a Claude Code permission prompt, or answer a question, that nobody had answered. Update with `pipx upgrade claude-telegram-bridge` (or `pip install -U claude-telegram-bridge`), then restart the bridge.
+
 > **Update notice (0.14.25):** Claude Code 2.1.341 changed its question screen, and bridge 0.14.24 or older sends no question or approval cards to Telegram with it. Update with `pipx upgrade claude-telegram-bridge` (or `pip install -U claude-telegram-bridge`), then restart the bridge: `systemctl --user restart claude-telegram-bridge` on Linux or WSL, `launchctl kickstart -k gui/$(id -u)/com.user.claude-telegram-bridge` on macOS.
 
 Control an already-running interactive Claude Code session from Telegram.

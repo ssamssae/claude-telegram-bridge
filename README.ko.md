@@ -4,6 +4,8 @@
 
 > **합친 판이 나왔어요:** 텔레그램·슬랙·디스코드와 여러 AI를 한 프로그램에서 쓰는 [통합 브릿지](https://github.com/ssamssae/unified-bridge)를 공개했어요. 이 브릿지는 그대로 쓸 수 있어요.
 
+> **보안 업데이트 (0.14.29):** 0.12.0부터 0.14.28까지는 아무도 답하지 않은 Claude Code의 허가 창이나 질문에 브릿지가 대신 답할 수 있었습니다. `pipx upgrade claude-telegram-bridge`(pip로 설치했으면 `pip install -U claude-telegram-bridge`)로 업데이트한 뒤 브릿지를 다시 켜세요.
+
 > **업데이트 안내 (0.14.25):** Claude Code 2.1.341부터 질문 화면이 바뀌어, 브릿지 0.14.24 이하는 질문·승인 카드를 텔레그램에 보내지 못합니다. `pipx upgrade claude-telegram-bridge`(pip로 설치했으면 `pip install -U claude-telegram-bridge`)로 업데이트한 뒤 브릿지를 다시 켜세요. Linux·WSL은 `systemctl --user restart claude-telegram-bridge`, macOS는 `launchctl kickstart -k gui/$(id -u)/com.user.claude-telegram-bridge`입니다.
 
 텔레그램의 본인 전용 봇으로 컴퓨터의 Claude에 메시지를 보내고 답변을 받습니다.
